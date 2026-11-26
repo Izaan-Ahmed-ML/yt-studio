@@ -3,6 +3,9 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 from typing import Iterable
+from .config import configure_model_cache
+
+
 def _run(command: list[str]) -> None:
     result = subprocess.run(
         command,
@@ -38,12 +41,13 @@ def probe_duration(path: Path) -> float:
 
 
 def whisper_subtitles(voice_path: Path, output_srt: Path) -> None:
+    cache_root = configure_model_cache()
     try:
         import whisper
     except ImportError as exc:
         raise RuntimeError("OpenAI Whisper is not installed in this runtime.") from exc
 
-    model = whisper.load_model("base")
+    model = whisper.load_model("base", download_root=str(cache_root / "whisper"))
     result = model.transcribe(str(voice_path), word_timestamps=True)
     output_srt.parent.mkdir(parents=True, exist_ok=True)
     lines = []

@@ -146,12 +146,22 @@ def create_panel(config: StudioConfig):
         if not selected_scenes:
             append_log("Select at least one scene for Wan animation in the Script tab.")
             return
+        missing_keyframes = [
+            config.project_root / "images" / f"scene-{scene['id']:03d}.png"
+            for scene in selected_scenes
+            if not (config.project_root / "images" / f"scene-{scene['id']:03d}.png").exists()
+        ]
+        if missing_keyframes:
+            append_log(
+                "ERROR: Generate keyframes before Wan animation. Missing: "
+                + ", ".join(str(path) for path in missing_keyframes)
+            )
+            return
         try:
             from .videogen import WanVideoGenerator
 
             generator = WanVideoGenerator(config)
-            generator.load()
-            append_log(f"Wan model placement: {generator.pipeline.hf_device_map}")
+            generator.load(log_callback=append_log)
             for scene in selected_scenes:
                 keyframe = (
                     config.project_root
@@ -162,7 +172,7 @@ def create_panel(config: StudioConfig):
                     f"Generating Wan clip for scene {scene['id']} "
                     f"({config.video_frames} frames)..."
                 )
-                clip = generator.generate(scene, keyframe)
+                clip = generator.generate(scene, keyframe, log_callback=append_log)
                 append_log(f"Saved animated clip: {clip}")
             status.value = "<b>Animated clips ready</b>"
         except Exception as exc:

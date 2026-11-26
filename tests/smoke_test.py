@@ -3,13 +3,15 @@ import subprocess
 import tempfile
 from pathlib import Path
 import sys
+import os
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from studio.assembly import format_timestamp
 from studio.assembly import render_slideshow
-from studio.config import StudioConfig
+from studio.config import StudioConfig, configure_model_cache
 from studio.scriptgen import split_scenes
 
 
@@ -29,6 +31,15 @@ def test_script_split():
 
 def test_timestamp():
     assert format_timestamp(3661.123) == "01:01:01,123"
+
+
+def test_model_cache_path():
+    with tempfile.TemporaryDirectory() as directory:
+        expected = Path(directory) / "hf-cache"
+        with patch.dict(os.environ, {"STUDIO_HF_HOME": str(expected)}):
+            cache_root = configure_model_cache()
+            assert cache_root == expected
+            assert (expected / "hub").is_dir()
 
 
 def test_ffmpeg():
@@ -83,6 +94,7 @@ def test_slideshow_render():
 if __name__ == "__main__":
     test_script_split()
     test_timestamp()
+    test_model_cache_path()
     test_ffmpeg()
     test_slideshow_render()
     print("Smoke tests passed")

@@ -1,101 +1,199 @@
+from __future__ import annotations
+
+import os
 from pathlib import Path
-from typing import Any
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Callable
+
+from .config import configure_model_cache
 
 
 class WanVideoGenerator:
-    model_id = "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers"
+    model_id = "Wan-AI/Wan2.2-TI2V-5B"
+    repository_url = "https://github.com/Wan-Video/Wan2.2.git"
 
     def __init__(self, config: Any):
         self.config = config
-        self.pipeline = None
+        self.cache_root = None
+        self.repository_root = None
+        self.checkpoint_dir = None
+        self.log_callback: Callable[[str], None] = print
 
-    def load(self) -> None:
+    def load(self, log_callback: Callable[[str], None] = print) -> None:
         import torch
 
+        self.log_callback = log_callback
         if not torch.cuda.is_available():
             raise RuntimeError("Wan video generation requires a CUDA GPU runtime.")
         if torch.cuda.device_count() < 2:
             raise RuntimeError(
-                "The Kaggle Wan setup expects two visible GPUs so Diffusers can "
-                "balance components across them."
+                "Wan 2.2 5B Kaggle generation is configured for two visible GPUs."
             )
 
-        try:
-            from diffusers import WanImageToVideoPipeline
-            from diffusers.quantizers import PipelineQuantizationConfig
-        except ImportError as exc:
+        self.cache_root = configure_model_cache()
+        self.repository_root = self.cache_root.parent / "wan22-source"
+        self.checkpoint_dir = self.cache_root.parent / "wan22-ti2v-5b"
+
+        self.log_callback(
+            f"GPU DEBUG: CUDA is available; {torch.cuda.device_count()} GPUs visible."
+        )
+        for index in range(torch.cuda.device_count()):
+            props = torch.cuda.get_device_properties(index)
+            self.log_callback(
+                f"GPU DEBUG: cuda:{index} = {props.name}, "
+                f"{props.total_memory / 1024**3:.1f} GiB total VRAM."
+            )
+
+        self.log_callback("Downloading/locating the official Wan 2.2 runtime...")
+        self._ensure_runtime()
+        self.log_callback("Downloading/locating Wan 2.2 TI2V-5B weights...")
+        self._ensure_model()
+
+    def _ensure_runtime(self) -> None:
+        script = self.repository_root / "generate.py"
+        if script.exists():
+            return
+
+        if shutil.which("git") is None:
+            raise RuntimeError("Git is required to download the Wan 2.2 runtime.")
+
+        result = subprocess.run(
+            [
+                "git", "clone", "--depth", "1",
+                self.repository_url, str(self.repository_root),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if result.returncode != 0:
             raise RuntimeError(
-                "Wan image-to-video needs a recent Diffusers install and "
-                "bitsandbytes. Rerun the notebook dependency cell."
-            ) from exc
+                f"Could not download Wan 2.2 runtime (exit {result.returncode}):\n"
+                f"{(result.stderr or result.stdout).strip()}"
+            )
 
-        quantization_config = PipelineQuantizationConfig(
-            quant_backend="bitsandbytes_4bit",
-            quant_kwargs={
-                "load_in_4bit": True,
-                "bnb_4bit_quant_type": "nf4",
-                "bnb_4bit_compute_dtype": torch.float16,
-            },
-            components_to_quantize=["transformer"],
+    def _ensure_model(self) -> None:
+        from huggingface_hub import snapshot_download
+
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        snapshot_download(
+            repo_id=self.model_id,
+            local_dir=str(self.checkpoint_dir),
+            cache_dir=str(self.cache_root / "hub"),
         )
-        max_memory = {
-            device: f"{max(1, int(torch.cuda.get_device_properties(device).total_memory / 1024**3) - 2)}GiB"
-            for device in range(torch.cuda.device_count())
-        }
 
-        self.pipeline = WanImageToVideoPipeline.from_pretrained(
-            self.model_id,
-            torch_dtype=torch.float16,
-            quantization_config=quantization_config,
-            device_map="balanced",
-            max_memory=max_memory,
+    def _gpu_activity(self) -> str:
+        query = [
+            "nvidia-smi",
+            "--query-gpu=index,name,utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ]
+        result = subprocess.run(
+            query,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
-        self.pipeline.enable_vae_slicing()
-        self.pipeline.enable_vae_tiling()
+        if result.returncode != 0:
+            return f"GPU DEBUG: nvidia-smi failed: {result.stderr.strip()}"
+        return "GPU DEBUG (index, name, util %, memory used/total MiB): " + (
+            result.stdout.strip().replace("\n", " | ")
+        )
 
-    def generate(self, scene: dict, keyframe: Path) -> Path:
+    def generate(
+        self,
+        scene: dict,
+        keyframe: Path,
+        log_callback: Callable[[str], None] | None = None,
+    ) -> Path:
+        if log_callback is not None:
+            self.log_callback = log_callback
         if not keyframe.exists():
             raise FileNotFoundError(f"Scene keyframe not found: {keyframe}")
-        if self.pipeline is None:
-            self.load()
+        if self.repository_root is None or self.checkpoint_dir is None:
+            self.load(self.log_callback)
+        if self.checkpoint_dir is None or self.repository_root is None:
+            raise RuntimeError("Wan 2.2 runtime was not initialized.")
 
-        import torch
-        from PIL import Image, ImageOps
-        from diffusers.utils import export_to_video
+        keyframe = keyframe.resolve()
+        output = (
+            self.config.project_root / "clips" / f"scene-{scene['id']:03d}.mp4"
+        ).resolve()
+        output.parent.mkdir(parents=True, exist_ok=True)
 
         if self.config.aspect == "9:16":
-            size = (480, 832)
+            size = "704*1280"
         else:
-            size = (832, 480)
+            size = "1280*704"
 
-        with Image.open(keyframe) as source:
-            image = ImageOps.fit(source.convert("RGB"), size, method=Image.Resampling.LANCZOS)
-
-        generator_device = getattr(
-            self.pipeline, "_execution_device", torch.device("cuda:0")
-        )
         prompt = (
-            f"{scene['prompt']}. Animate the scene continuously: "
-            "natural subject and environmental movement, subtle cinematic camera "
-            "motion, coherent action throughout, preserve the keyframe's subject "
-            "and visual style. No cuts, no text, no subtitles."
+            f"{scene['prompt']}. Animate the scene continuously with natural "
+            "subject and environmental movement, subtle cinematic camera motion, "
+            "coherent action, and preserve the keyframe's subject and visual style. "
+            "No cuts, text, or subtitles."
         )
-        result = self.pipeline(
-            image=image,
-            prompt=prompt,
-            negative_prompt=(
-                "static image, frozen motion, flicker, jitter, scene cuts, "
-                "text, subtitles, watermark, distorted anatomy, blurry"
-            ),
-            height=size[1],
-            width=size[0],
-            num_frames=self.config.video_frames,
-            num_inference_steps=self.config.video_steps,
-            guidance_scale=5.0,
-            generator=torch.Generator(device=generator_device).manual_seed(scene["seed"]),
+        command = [
+            sys.executable, "-m", "torch.distributed.run",
+            "--nproc_per_node=2",
+            str(self.repository_root / "generate.py"),
+            "--task", "ti2v-5B",
+            "--size", size,
+            "--ckpt_dir", str(self.checkpoint_dir),
+            "--dit_fsdp",
+            "--t5_fsdp",
+            "--ulysses_size", "2",
+            "--convert_model_dtype",
+            "--image", str(keyframe),
+            "--prompt", prompt,
+            "--frame_num", str(self.config.video_frames),
+            "--sample_steps", str(self.config.video_steps),
+            "--sample_guide_scale", "5.0",
+            "--base_seed", str(scene["seed"]),
+            "--save_file", str(output),
+        ]
+
+        log_path = output.with_suffix(".log")
+        environment = os.environ.copy()
+        environment["CUDA_VISIBLE_DEVICES"] = "0,1"
+        self.log_callback(self._gpu_activity())
+        self.log_callback(
+            f"Wan 2.2 5B I2V: generating {self.config.video_frames} frames "
+            f"on cuda:0 and cuda:1. Worker log: {log_path}"
         )
 
-        output = self.config.project_root / "clips" / f"scene-{scene['id']:03d}.mp4"
-        output.parent.mkdir(parents=True, exist_ok=True)
-        export_to_video(result.frames[0], str(output), fps=self.config.video_fps)
+        started = time.monotonic()
+        with log_path.open("w", encoding="utf-8") as worker_log:
+            process = subprocess.Popen(
+                command,
+                cwd=str(self.repository_root),
+                env=environment,
+                stdout=worker_log,
+                stderr=subprocess.STDOUT,
+            )
+            while process.poll() is None:
+                time.sleep(8)
+                self.log_callback(self._gpu_activity())
+            return_code = process.wait()
+
+        elapsed = time.monotonic() - started
+        self.log_callback(
+            f"Wan worker exited with code {return_code} after {elapsed:.1f}s."
+        )
+        worker_output = log_path.read_text(encoding="utf-8", errors="replace")
+        if return_code != 0:
+            tail = "\n".join(worker_output.splitlines()[-40:])
+            raise RuntimeError(
+                f"Wan 2.2 worker failed with exit code {return_code}.\n"
+                f"Full worker log: {log_path}\n{tail}"
+            )
+        if not output.exists():
+            raise RuntimeError(
+                f"Wan 2.2 exited successfully but did not create {output}.\n"
+                f"Worker log: {log_path}\n"
+                f"{worker_output[-4000:]}"
+            )
+        self.log_callback(self._gpu_activity())
         return output

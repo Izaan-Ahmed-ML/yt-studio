@@ -1,6 +1,8 @@
 from pathlib import Path
 from typing import Any
 
+from .config import configure_model_cache
+
 
 class ImageGenerator:
     def __init__(self, config: Any):
@@ -8,6 +10,7 @@ class ImageGenerator:
         self.pipe = None
 
     def load(self) -> None:
+        cache_root = configure_model_cache()
         try:
             import torch
             from diffusers import DiffusionPipeline
@@ -26,6 +29,7 @@ class ImageGenerator:
             model_id,
             torch_dtype=dtype,
             use_safetensors=True,
+            cache_dir=str(cache_root / "hub"),
         )
         self.pipe.enable_model_cpu_offload()
 

@@ -35,9 +35,13 @@ tests/
 4. Run the setup cell. It clones or pulls the repository and starts the panel.
 5. Enter a project name and channel look, split the script, generate keyframes, select scenes for Wan animation, add voice, and render.
 
-The Wan button generates a short image-to-video clip for each selected scene. Start with one selected scene and 17 frames to test the setup, then increase the frame count for longer clips. In the Kaggle notebook, choose both T4 GPUs. Diffusers quantizes Wan's transformer to 4-bit and balances pipeline components across the visible GPUs; two T4s provide 30 GB aggregate memory but do not behave like one 30 GB GPU. Generation may be slow or run out of memory. Check the Log output for the model placement and any original runtime errors.
+The Wan button generates an image-to-video clip for each selected scene using the official Wan 2.2 TI2V-5B runtime. Start with one selected scene and 17 frames to test the setup, then increase the frame count for longer clips. Wan clips currently require Kaggle with both T4 GPUs enabled. The project launches Wan's native two-GPU FSDP/Ulysses inference; its attention implementation falls back to PyTorch SDPA when FlashAttention is unavailable. Two T4s provide 30 GB aggregate memory but do not behave like one 30 GB GPU. Generation may be slow or run out of memory. Keyframe-only workflow can run on a single GPU.
 
-For Colab, open the notebook in Colab and enable a GPU runtime. Save projects to Google Drive by setting `STUDIO_PROJECT_ROOT` to a Drive folder.
+The Log box prints detected CUDA devices and samples `nvidia-smi` GPU utilization and memory while Wan is running. It also includes the worker log tail if generation fails. Wan's code and TI2V-5B weights are downloaded on the first clip request to the writable Kaggle cache.
+
+The notebook stores Hugging Face model downloads in a writable cache under `/kaggle/working/.cache/huggingface` (or `/content/.cache/huggingface` in Colab), not the system cache.
+
+For Colab, open the notebook in Colab and enable a GPU runtime for the keyframe-only workflow. Wan clips require two visible GPUs and are not currently supported on a single-GPU Colab runtime. Save projects to Google Drive by setting `STUDIO_PROJECT_ROOT` to a Drive folder.
 
 ## No local hardware required
 
