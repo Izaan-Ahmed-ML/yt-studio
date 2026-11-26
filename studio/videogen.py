@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import time
 from typing import Any, Callable
 
@@ -20,6 +19,7 @@ class WanVideoGenerator:
         self.cache_root = None
         self.repository_root = None
         self.checkpoint_dir = None
+        self.worker_python = None
         self.log_callback: Callable[[str], None] = print
 
     def load(self, log_callback: Callable[[str], None] = print) -> None:
@@ -36,6 +36,11 @@ class WanVideoGenerator:
         self.cache_root = configure_model_cache()
         self.repository_root = self.cache_root.parent / "wan22-source"
         self.checkpoint_dir = self.cache_root.parent / "wan22-ti2v-5b"
+        environment_root = self.cache_root.parent / "wan22-env"
+        if os.name == "nt":
+            self.worker_python = environment_root / "Scripts" / "python.exe"
+        else:
+            self.worker_python = environment_root / "bin" / "python"
 
         self.log_callback(
             f"GPU DEBUG: CUDA is available; {torch.cuda.device_count()} GPUs visible."
@@ -49,6 +54,8 @@ class WanVideoGenerator:
 
         self.log_callback("Downloading/locating the official Wan 2.2 runtime...")
         self._ensure_runtime()
+        self.log_callback("Preparing the isolated Wan Python environment...")
+        self._ensure_environment(environment_root)
         self.log_callback("Downloading/locating Wan 2.2 TI2V-5B weights...")
         self._ensure_model()
 
@@ -74,6 +81,48 @@ class WanVideoGenerator:
                 f"Could not download Wan 2.2 runtime (exit {result.returncode}):\n"
                 f"{(result.stderr or result.stdout).strip()}"
             )
+
+    def _ensure_environment(self, environment_root: Path) -> None:
+        from venv import EnvBuilder
+
+        marker = environment_root / ".yt-studio-wan-dependencies"
+        if self.worker_python.exists() and marker.exists():
+            return
+
+        if not self.worker_python.exists():
+            EnvBuilder(
+                with_pip=True,
+                system_site_packages=True,
+            ).create(str(environment_root))
+
+        packages = [
+            "numpy>=1.23.5,<2",
+            "diffusers>=0.31",
+            "transformers>=4.49.0,<=4.51.3",
+            "accelerate>=1.1.1",
+            "safetensors",
+            "easydict>=1.13",
+            "opencv-python-headless<4.12",
+            "imageio[ffmpeg]>=2.34",
+            "ftfy>=6.2",
+            "tqdm",
+        ]
+        result = subprocess.run(
+            [
+                str(self.worker_python), "-m", "pip", "install",
+                "--disable-pip-version-check",
+                *packages,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Could not prepare Wan dependencies (exit {result.returncode}):\n"
+                f"{(result.stderr or result.stdout).strip()}"
+            )
+        marker.write_text("Wan 2.2 worker dependencies installed\n", encoding="utf-8")
 
     def _ensure_model(self) -> None:
         from huggingface_hub import snapshot_download
@@ -117,6 +166,8 @@ class WanVideoGenerator:
             self.load(self.log_callback)
         if self.checkpoint_dir is None or self.repository_root is None:
             raise RuntimeError("Wan 2.2 runtime was not initialized.")
+        if self.worker_python is None or not self.worker_python.exists():
+            raise RuntimeError("Wan 2.2 worker Python environment was not initialized.")
 
         keyframe = keyframe.resolve()
         output = (
@@ -136,7 +187,7 @@ class WanVideoGenerator:
             "No cuts, text, or subtitles."
         )
         command = [
-            sys.executable, "-m", "torch.distributed.run",
+            str(self.worker_python), "-m", "torch.distributed.run",
             "--nproc_per_node=2",
             str(self.repository_root / "generate.py"),
             "--task", "ti2v-5B",
