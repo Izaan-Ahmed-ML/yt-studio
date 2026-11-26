@@ -7,7 +7,7 @@ YT Studio is a cloud-first notebook application for creating narrated, AI-assist
 1. Paste a script and optional voice recording.
 2. Split the script into scenes.
 3. Generate Z-Image or SDXL keyframes on the cloud GPU.
-4. Optionally generate Wan 2.1 clips for selected scenes.
+4. Optionally generate Wan 2.2 clips for selected scenes.
 5. Transcribe voice with Whisper and render the final MP4 with FFmpeg.
 6. Download the result and upload it to YouTube yourself.
 
@@ -37,7 +37,7 @@ tests/
 
 The Wan button generates an image-to-video clip for each selected scene using the official Wan 2.2 TI2V-5B runtime. Start with one selected scene and 17 frames to test the setup, then increase the frame count for longer clips. Wan clips currently require Kaggle with both T4 GPUs enabled. The project launches Wan's native two-GPU FSDP/Ulysses inference; its attention implementation falls back to PyTorch SDPA when FlashAttention is unavailable. Two T4s provide 30 GB aggregate memory but do not behave like one 30 GB GPU. Generation may be slow or run out of memory. Keyframe-only workflow can run on a single GPU.
 
-The Log box prints detected CUDA devices and samples `nvidia-smi` GPU utilization and memory while Wan is running. It also includes the worker log tail if generation fails. Wan's code and TI2V-5B weights are downloaded on the first clip request to the writable Kaggle cache. Wan's NumPy <2 and Transformers pins are installed in a separate worker environment, keeping Kaggle's main environment on NumPy 2.
+The Log box prints detected CUDA devices and samples `nvidia-smi` GPU utilization and memory while Wan is running. It also includes the worker log tail if generation fails. Wan's code and TI2V-5B weights are downloaded on the first clip request to the writable Kaggle cache. Wan's NumPy <2 and Transformers pins are installed into a separate writable package directory and added to the worker's `PYTHONPATH`, keeping Kaggle's main environment on NumPy 2 without relying on `venv` or `ensurepip`. The worker reuses Kaggle's installed CUDA-enabled PyTorch.
 
 The notebook stores Hugging Face model downloads in a writable cache under `/kaggle/working/.cache/huggingface` (or `/content/.cache/huggingface` in Colab), not the system cache.
 

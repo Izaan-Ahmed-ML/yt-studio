@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any, Callable
 
@@ -20,6 +21,7 @@ class WanVideoGenerator:
         self.repository_root = None
         self.checkpoint_dir = None
         self.worker_python = None
+        self.worker_packages = None
         self.log_callback: Callable[[str], None] = print
 
     def load(self, log_callback: Callable[[str], None] = print) -> None:
@@ -36,11 +38,8 @@ class WanVideoGenerator:
         self.cache_root = configure_model_cache()
         self.repository_root = self.cache_root.parent / "wan22-source"
         self.checkpoint_dir = self.cache_root.parent / "wan22-ti2v-5b"
-        environment_root = self.cache_root.parent / "wan22-env"
-        if os.name == "nt":
-            self.worker_python = environment_root / "Scripts" / "python.exe"
-        else:
-            self.worker_python = environment_root / "bin" / "python"
+        self.worker_python = Path(sys.executable)
+        self.worker_packages = self.cache_root.parent / "wan22-python-packages"
 
         self.log_callback(
             f"GPU DEBUG: CUDA is available; {torch.cuda.device_count()} GPUs visible."
@@ -54,8 +53,8 @@ class WanVideoGenerator:
 
         self.log_callback("Downloading/locating the official Wan 2.2 runtime...")
         self._ensure_runtime()
-        self.log_callback("Preparing the isolated Wan Python environment...")
-        self._ensure_environment(environment_root)
+        self.log_callback("Preparing isolated Wan Python dependencies...")
+        self._ensure_worker_packages()
         self.log_callback("Downloading/locating Wan 2.2 TI2V-5B weights...")
         self._ensure_model()
 
@@ -82,19 +81,15 @@ class WanVideoGenerator:
                 f"{(result.stderr or result.stdout).strip()}"
             )
 
-    def _ensure_environment(self, environment_root: Path) -> None:
-        from venv import EnvBuilder
+    def _ensure_worker_packages(self) -> None:
+        if self.worker_python is None or self.worker_packages is None:
+            raise RuntimeError("Wan worker paths were not initialized.")
 
-        marker = environment_root / ".yt-studio-wan-dependencies"
-        if self.worker_python.exists() and marker.exists():
+        marker = self.worker_packages / ".yt-studio-wan-dependencies"
+        if marker.exists():
             return
 
-        if not self.worker_python.exists():
-            EnvBuilder(
-                with_pip=True,
-                system_site_packages=True,
-            ).create(str(environment_root))
-
+        self.worker_packages.mkdir(parents=True, exist_ok=True)
         packages = [
             "numpy>=1.23.5,<2",
             "diffusers>=0.31",
@@ -111,6 +106,8 @@ class WanVideoGenerator:
             [
                 str(self.worker_python), "-m", "pip", "install",
                 "--disable-pip-version-check",
+                "--upgrade",
+                "--target", str(self.worker_packages),
                 *packages,
             ],
             stdout=subprocess.PIPE,
@@ -209,6 +206,12 @@ class WanVideoGenerator:
         log_path = output.with_suffix(".log")
         environment = os.environ.copy()
         environment["CUDA_VISIBLE_DEVICES"] = "0,1"
+        if self.worker_packages is not None:
+            existing_pythonpath = environment.get("PYTHONPATH")
+            environment["PYTHONPATH"] = os.pathsep.join(
+                path for path in (str(self.worker_packages), existing_pythonpath)
+                if path
+            )
         self.log_callback(self._gpu_activity())
         self.log_callback(
             f"Wan 2.2 5B I2V: generating {self.config.video_frames} frames "

@@ -13,6 +13,7 @@ from studio.assembly import format_timestamp
 from studio.assembly import render_slideshow
 from studio.config import StudioConfig, configure_model_cache
 from studio.scriptgen import split_scenes
+from studio.videogen import WanVideoGenerator
 
 
 def test_script_split():
@@ -40,6 +41,24 @@ def test_model_cache_path():
             cache_root = configure_model_cache()
             assert cache_root == expected
             assert (expected / "hub").is_dir()
+
+
+def test_wan_dependencies_use_target_directory():
+    with tempfile.TemporaryDirectory() as directory:
+        generator = WanVideoGenerator(StudioConfig())
+        generator.worker_python = Path(sys.executable)
+        generator.worker_packages = Path(directory) / "wan22-python-packages"
+        completed = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with patch("studio.videogen.subprocess.run", return_value=completed) as run:
+            generator._ensure_worker_packages()
+            generator._ensure_worker_packages()
+
+        command = run.call_args.args[0]
+        assert "--target" in command
+        assert str(generator.worker_packages) in command
+        assert "ensurepip" not in command
+        assert (generator.worker_packages / ".yt-studio-wan-dependencies").is_file()
+        assert run.call_count == 1
 
 
 def test_ffmpeg():
@@ -95,6 +114,7 @@ if __name__ == "__main__":
     test_script_split()
     test_timestamp()
     test_model_cache_path()
+    test_wan_dependencies_use_target_directory()
     test_ffmpeg()
     test_slideshow_render()
     print("Smoke tests passed")
