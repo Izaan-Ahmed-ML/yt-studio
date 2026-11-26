@@ -32,6 +32,8 @@ class StudioConfig:
 
 
 def configure_model_cache() -> Path:
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
+
     custom_root = os.environ.get("STUDIO_HF_HOME")
     if custom_root:
         cache_root = Path(custom_root).expanduser()

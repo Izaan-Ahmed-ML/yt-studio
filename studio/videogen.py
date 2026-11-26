@@ -125,11 +125,25 @@ class WanVideoGenerator:
         from huggingface_hub import snapshot_download
 
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        snapshot_download(
-            repo_id=self.model_id,
-            local_dir=str(self.checkpoint_dir),
-            cache_dir=str(self.cache_root / "hub"),
+        available_gib = (
+            shutil.disk_usage(self.checkpoint_dir).free / 1024**3
         )
+        self.log_callback(
+            "HF DEBUG: Xet transfers disabled; "
+            f"{available_gib:.1f} GiB free for the Wan checkpoint download."
+        )
+        try:
+            snapshot_download(
+                repo_id=self.model_id,
+                local_dir=str(self.checkpoint_dir),
+                cache_dir=str(self.cache_root / "hub"),
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "Wan checkpoint download failed. Check Kaggle Internet access "
+                "and available disk space, then retry; Hugging Face can resume "
+                f"partial downloads. Original error: {exc}"
+            ) from exc
 
     def _gpu_activity(self) -> str:
         query = [

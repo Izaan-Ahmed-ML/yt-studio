@@ -37,10 +37,15 @@ def test_timestamp():
 def test_model_cache_path():
     with tempfile.TemporaryDirectory() as directory:
         expected = Path(directory) / "hf-cache"
-        with patch.dict(os.environ, {"STUDIO_HF_HOME": str(expected)}):
+        with patch.dict(
+            os.environ,
+            {"STUDIO_HF_HOME": str(expected)},
+            clear=True,
+        ):
             cache_root = configure_model_cache()
             assert cache_root == expected
             assert (expected / "hub").is_dir()
+            assert os.environ["HF_HUB_DISABLE_XET"] == "1"
 
 
 def test_wan_dependencies_use_target_directory():
