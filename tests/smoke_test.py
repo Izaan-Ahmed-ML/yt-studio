@@ -8,6 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from studio.assembly import format_timestamp
+from studio.assembly import render_slideshow
+from studio.config import StudioConfig
 from studio.scriptgen import split_scenes
 
 
@@ -35,8 +37,36 @@ def test_ffmpeg():
         assert output.exists()
 
 
+def test_slideshow_render():
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        print("SKIP: slideshow render; FFmpeg not installed")
+        return
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        image = root / "scene-001.png"
+        voice = root / "voice.wav"
+        output = root / "final.mp4"
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", "color=c=blue:s=320x180:d=1",
+            "-frames:v", "1", str(image),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", "sine=frequency=440:duration=1",
+            "-c:a", "pcm_s16le", str(voice),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        config = StudioConfig()
+        config.project_name = "smoke"
+        config.width = 320
+        config.height = 180
+        render_slideshow([image], voice, output, config)
+        assert output.exists() and output.stat().st_size > 0
+
+
 if __name__ == "__main__":
     test_script_split()
     test_timestamp()
     test_ffmpeg()
+    test_slideshow_render()
     print("Smoke tests passed")

@@ -111,14 +111,19 @@ def create_panel(config: StudioConfig):
             append_log("Upload a voice recording to the project as voice.wav.")
             return
         try:
-            from .assembly import render_slideshow, whisper_subtitles
+            from .assembly import (
+                normalize_voice,
+                render_slideshow,
+                whisper_subtitles,
+            )
 
             images = sorted((config.project_root / "images").glob("scene-*.png"))
             captions = config.project_root / "captions.srt"
-            whisper_subtitles(voice, captions)
+            normalized_voice = normalize_voice(voice)
+            whisper_subtitles(normalized_voice, captions)
             output = config.project_root / "final.mp4"
             render_slideshow(
-                images, voice, output, config,
+                images, normalized_voice, output, config,
                 subtitle_path=captions,
                 title=project.value,
             )
