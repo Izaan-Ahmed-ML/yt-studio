@@ -33,7 +33,9 @@ tests/
 2. Create a Kaggle notebook and upload `notebooks/studio.ipynb`.
 3. Enable GPU, Internet, and a modest storage allowance.
 4. Run the setup cell. It clones or pulls the repository and starts the panel.
-5. Enter a project name and channel look, split the script, generate keyframes, add voice, and render.
+5. Enter a project name and channel look, split the script, generate keyframes, select scenes for Wan animation, add voice, and render.
+
+The Wan button generates a short image-to-video clip for each selected scene. Start with one selected scene and 17 frames to test the setup, then increase the frame count for longer clips. In the Kaggle notebook, choose both T4 GPUs. Diffusers quantizes Wan's transformer to 4-bit and balances pipeline components across the visible GPUs; two T4s provide 30 GB aggregate memory but do not behave like one 30 GB GPU. Generation may be slow or run out of memory. Check the Log output for the model placement and any original runtime errors.
 
 For Colab, open the notebook in Colab and enable a GPU runtime. Save projects to Google Drive by setting `STUDIO_PROJECT_ROOT` to a Drive folder.
 

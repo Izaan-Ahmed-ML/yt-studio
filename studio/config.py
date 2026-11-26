@@ -15,6 +15,9 @@ class StudioConfig:
     seed: int = 42
     steps: int = 24
     guidance: float = 7.0
+    video_frames: int = 33
+    video_steps: int = 20
+    video_fps: int = 16
 
     @property
     def project_root(self) -> Path:

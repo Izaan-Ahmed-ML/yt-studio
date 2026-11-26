@@ -70,6 +70,7 @@ def render_slideshow(
     config,
     subtitle_path: Path | None = None,
     title: str = "",
+    video_paths: dict[int, Path] | None = None,
 ) -> None:
     if not voice_path.exists():
         raise FileNotFoundError(f"Voice recording not found: {voice_path}")
@@ -86,24 +87,40 @@ def render_slideshow(
     scene_duration = voice_duration / len(image_paths)
     output.parent.mkdir(parents=True, exist_ok=True)
 
+    video_paths = video_paths or {}
     command = ["ffmpeg", "-y", "-nostdin"]
-    for image_path in image_paths:
-        command.extend([
-            "-loop", "1",
-            "-framerate", str(config.fps),
-            "-t", f"{scene_duration:.6f}",
-            "-i", str(image_path),
-        ])
+    for index, image_path in enumerate(image_paths, 1):
+        clip = video_paths.get(index)
+        if clip and clip.exists():
+            command.extend(["-i", str(clip)])
+        else:
+            command.extend([
+                "-loop", "1",
+                "-framerate", str(config.fps),
+                "-t", f"{scene_duration:.6f}",
+                "-i", str(image_path),
+            ])
     command.extend(["-i", str(normalized_voice)])
 
     filters = []
     for index in range(len(image_paths)):
-        filters.append(
+        video_filter = (
             f"[{index}:v]"
             f"scale={config.width}:{config.height}:force_original_aspect_ratio=increase,"
-            f"crop={config.width}:{config.height},"
-            f"fps={config.fps},format=yuv420p[v{index}]"
+            f"crop={config.width}:{config.height},fps={config.fps},"
         )
+        if index + 1 in video_paths and video_paths[index + 1].exists():
+            video_filter += (
+                f"tpad=stop_mode=clone:stop_duration={scene_duration:.6f},"
+                f"trim=duration={scene_duration:.6f},setpts=PTS-STARTPTS,"
+            )
+        else:
+            video_filter += (
+                f"zoompan=z='min(zoom+0.0008,1.12)':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d=1:s={config.width}x{config.height}:fps={config.fps},"
+            )
+        filters.append(f"{video_filter}format=yuv420p[v{index}]")
     concat_inputs = "".join(f"[v{index}]" for index in range(len(image_paths)))
     filters.append(f"{concat_inputs}concat=n={len(image_paths)}:v=1:a=0[vbase]")
 

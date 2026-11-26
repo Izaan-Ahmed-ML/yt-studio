@@ -13,6 +13,19 @@ def create_panel(config: StudioConfig):
     look = widgets.Text(value=config.look, description="Look:")
     aspect = widgets.Dropdown(options=["16:9", "9:16"], value=config.aspect, description="Aspect:")
     model = widgets.Dropdown(options=["sdxl", "z-image"], value=config.image_model, description="Model:")
+    video_frames = widgets.Dropdown(
+        options=[17, 33, 49, 65, 81],
+        value=config.video_frames,
+        description="Clip frames:",
+    )
+    video_steps = widgets.IntSlider(
+        value=config.video_steps,
+        min=10,
+        max=30,
+        step=2,
+        description="Wan steps:",
+        continuous_update=False,
+    )
     script = widgets.Textarea(
         value="",
         placeholder="Paste your narration script here...",
@@ -36,6 +49,8 @@ def create_panel(config: StudioConfig):
         config.look = look.value.strip()
         config.aspect = aspect.value
         config.image_model = model.value
+        config.video_frames = video_frames.value
+        config.video_steps = video_steps.value
         config.apply_aspect()
         root = config.project_root
         root.mkdir(parents=True, exist_ok=True)
@@ -47,8 +62,15 @@ def create_panel(config: StudioConfig):
                 "image_model": config.image_model,
                 "width": config.width,
                 "height": config.height,
+                "video_frames": config.video_frames,
+                "video_steps": config.video_steps,
             }, indent=2),
             encoding="utf-8",
+        )
+
+    def save_scenes() -> None:
+        (config.project_root / "scenes.json").write_text(
+            json.dumps(scenes, indent=2), encoding="utf-8"
         )
 
     def append_log(message: str) -> None:
@@ -78,15 +100,29 @@ def create_panel(config: StudioConfig):
         scenes = split_scenes(script.value)
         for scene in scenes:
             scene["prompt"] = build_prompt(scene, config.look)
-        (config.project_root / "scenes.json").write_text(
-            json.dumps(scenes, indent=2), encoding="utf-8"
-        )
+        save_scenes()
         with scene_list:
             scene_list.clear_output()
             print(f"{len(scenes)} scenes")
             for scene in scenes:
-                print(f"\nScene {scene['id']}: {scene['text']}")
-                print(f"Prompt: {scene['prompt']}")
+                animate = widgets.Checkbox(
+                    value=scene["clip"],
+                    description="Generate animated Wan clip",
+                    indent=False,
+                )
+
+                def set_clip(change, selected_scene=scene):
+                    selected_scene["clip"] = change["new"]
+                    save_scenes()
+
+                animate.observe(set_clip, names="value")
+                display(widgets.VBox([
+                    widgets.HTML(
+                        f"<b>Scene {scene['id']}</b>: {scene['text']}<br>"
+                        f"<small>Prompt: {scene['prompt']}</small>"
+                    ),
+                    animate,
+                ]))
         status.value = f"<b>{len(scenes)} scenes ready</b>"
 
     def generate_images(_):
@@ -104,6 +140,34 @@ def create_panel(config: StudioConfig):
         except Exception as exc:
             append_log(f"ERROR: {type(exc).__name__}: {exc}")
 
+    def generate_clips(_):
+        save_config()
+        selected_scenes = [scene for scene in scenes if scene.get("clip")]
+        if not selected_scenes:
+            append_log("Select at least one scene for Wan animation in the Script tab.")
+            return
+        try:
+            from .videogen import WanVideoGenerator
+
+            generator = WanVideoGenerator(config)
+            generator.load()
+            append_log(f"Wan model placement: {generator.pipeline.hf_device_map}")
+            for scene in selected_scenes:
+                keyframe = (
+                    config.project_root
+                    / "images"
+                    / f"scene-{scene['id']:03d}.png"
+                )
+                append_log(
+                    f"Generating Wan clip for scene {scene['id']} "
+                    f"({config.video_frames} frames)..."
+                )
+                clip = generator.generate(scene, keyframe)
+                append_log(f"Saved animated clip: {clip}")
+            status.value = "<b>Animated clips ready</b>"
+        except Exception as exc:
+            append_log(f"ERROR: {type(exc).__name__}: {exc}")
+
     def render(_):
         save_config()
         voice = config.project_root / "voice.wav"
@@ -118,6 +182,10 @@ def create_panel(config: StudioConfig):
             )
 
             images = sorted((config.project_root / "images").glob("scene-*.png"))
+            clips = {
+                int(path.stem.split("-")[-1]): path
+                for path in (config.project_root / "clips").glob("scene-*.mp4")
+            }
             captions = config.project_root / "captions.srt"
             normalized_voice = normalize_voice(voice)
             whisper_subtitles(normalized_voice, captions)
@@ -126,6 +194,7 @@ def create_panel(config: StudioConfig):
                 images, normalized_voice, output, config,
                 subtitle_path=captions,
                 title=project.value,
+                video_paths=clips,
             )
             append_log(f"Rendered {output}")
             status.value = "<b>Video ready</b>"
@@ -136,6 +205,8 @@ def create_panel(config: StudioConfig):
     split_button.on_click(split)
     image_button = widgets.Button(description="Generate keyframes", button_style="success")
     image_button.on_click(generate_images)
+    clip_button = widgets.Button(description="Generate Wan clips", button_style="success")
+    clip_button.on_click(generate_clips)
     render_button = widgets.Button(description="Render video", button_style="warning")
     render_button.on_click(render)
 
@@ -154,7 +225,8 @@ def create_panel(config: StudioConfig):
         widgets.HTML("<h3>Voice and final render</h3>"),
         voice_upload,
         voice_status,
-        widgets.HBox([image_button, render_button]),
+        widgets.HBox([video_frames, video_steps]),
+        widgets.HBox([image_button, clip_button, render_button]),
     ])
     tabs = widgets.Tab([
         project_tab,

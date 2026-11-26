@@ -17,6 +17,14 @@ def test_script_split():
     scenes = split_scenes("First scene about a city. It has clear details.\n\nSecond scene begins.")
     assert len(scenes) == 2
     assert scenes[0]["id"] == 1
+    test_script = (
+        "The night sky has always inspired curiosity. "
+        "From Earth, distant stars appear as tiny points of light, yet each one "
+        "may be a sun surrounded by worlds. Every discovery brings the universe "
+        "a little closer. It reminds us that exploration begins with a simple "
+        "question: what lies beyond the horizon?"
+    )
+    assert len(split_scenes(test_script)) >= 2
 
 
 def test_timestamp():
@@ -44,6 +52,7 @@ def test_slideshow_render():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         image = root / "scene-001.png"
+        clip = root / "scene-001.mp4"
         voice = root / "voice.wav"
         output = root / "final.mp4"
         subprocess.run([
@@ -56,11 +65,18 @@ def test_slideshow_render():
             "-i", "sine=frequency=440:duration=1",
             "-c:a", "pcm_s16le", str(voice),
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", "testsrc=size=320x180:rate=12:duration=1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         config = StudioConfig()
         config.project_name = "smoke"
         config.width = 320
         config.height = 180
         render_slideshow([image], voice, output, config)
+        assert output.exists() and output.stat().st_size > 0
+        render_slideshow([image], voice, output, config, video_paths={1: clip})
         assert output.exists() and output.stat().st_size > 0
 
 
