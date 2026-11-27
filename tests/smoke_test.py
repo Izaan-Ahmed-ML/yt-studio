@@ -1,19 +1,41 @@
+import io
+import json
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 import sys
 import os
+from types import SimpleNamespace
 from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from studio.assembly import format_timestamp
-from studio.assembly import render_slideshow
-from studio.config import StudioConfig, configure_model_cache
-from studio.scriptgen import split_scenes
-from studio.videogen import WanVideoGenerator
+from studio.assembly import (
+    allocate_scene_durations,
+    clear_scene_outputs,
+    format_timestamp,
+    load_scene_images,
+    render_slideshow,
+    split_caption_segments,
+    whisper_subtitles,
+)
+from studio.config import (
+    StudioConfig,
+    backup_project,
+    configure_model_cache,
+    restore_project,
+)
+from studio.imagegen import ImageGenerator, create_thumbnail, release_gpu_memory
+from studio.panel import _run_task
+from studio.scriptgen import (
+    build_prompt,
+    rewrite_prompts_with_gemini,
+    split_scenes,
+)
+from studio.videogen import VideoGenerator
 
 
 def test_script_split():
@@ -34,6 +56,254 @@ def test_timestamp():
     assert format_timestamp(3661.123) == "01:01:01,123"
 
 
+def test_scene_duration_allocation():
+    durations = allocate_scene_durations(
+        ["one", "one two three"], total_duration=12
+    )
+    assert durations == [3, 9]
+    minimum_durations = allocate_scene_durations(
+        ["one", "one two three four five six seven eight nine"],
+        total_duration=10,
+    )
+    assert minimum_durations == [2, 8]
+    assert sum(minimum_durations) == 10
+    try:
+        allocate_scene_durations(["first", "second"], total_duration=3)
+    except ValueError as exc:
+        assert "too short" in str(exc)
+    else:
+        raise AssertionError("Expected a short voice duration to fail.")
+
+
+def test_caption_splitting_and_srt():
+    segment = {
+        "start": 2.0,
+        "end": 10.0,
+        "text": "one two three four five six seven eight nine ten eleven twelve",
+    }
+    captions = split_caption_segments([segment])
+    assert [len(text.split()) for _, _, text in captions] == [7, 5]
+    assert captions[0][0] == 2.0
+    assert captions[-1][1] == 10.0
+    first_duration = captions[0][1] - captions[0][0]
+    second_duration = captions[1][1] - captions[1][0]
+    assert abs(
+        first_duration / second_duration
+        - len(captions[0][2]) / len(captions[1][2])
+    ) < 0.02
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        voice = root / "voice.wav"
+        voice.write_bytes(b"test")
+        output = root / "captions.srt"
+        fake_model = SimpleNamespace(
+            transcribe=lambda *_args, **_kwargs: {"segments": [segment]}
+        )
+        fake_whisper = SimpleNamespace(load_model=lambda *_args, **_kwargs: fake_model)
+        with patch("studio.assembly.configure_model_cache", return_value=root):
+            with patch.dict(sys.modules, {"whisper": fake_whisper}):
+                whisper_subtitles(voice, output)
+        blocks = output.read_text(encoding="utf-8").strip().split("\n\n")
+        assert len(blocks) == 2
+        assert all("-->" in block for block in blocks)
+        assert all(
+            len(block.splitlines()[2].split()) <= 7 for block in blocks
+        )
+
+
+def test_manifest_image_order_and_stale_cleanup():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "images").mkdir()
+        (root / "clips").mkdir()
+        scenes = [
+            {"id": 3, "text": "third"},
+            {"id": 1, "text": "first"},
+        ]
+        (root / "scenes.json").write_text(json.dumps(scenes), encoding="utf-8")
+        for scene_id in [1, 3]:
+            (root / "images" / f"scene-{scene_id:03d}.png").write_bytes(b"image")
+            (root / "clips" / f"scene-{scene_id:03d}.mp4").write_bytes(b"clip")
+        loaded_scenes, images = load_scene_images(root)
+        assert [scene["id"] for scene in loaded_scenes] == [3, 1]
+        assert [path.name for path in images] == ["scene-003.png", "scene-001.png"]
+
+        (root / "images" / "scene-003.png").unlink()
+        try:
+            load_scene_images(root)
+        except FileNotFoundError as exc:
+            assert "3" in str(exc)
+        else:
+            raise AssertionError("Missing scene image should fail.")
+
+        clear_scene_outputs(root)
+        assert not list((root / "images").glob("scene-*.png"))
+        assert not list((root / "clips").glob("scene-*.mp4"))
+
+
+def test_render_timing_title_and_scene_ids():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        voice = root / "voice-normalized.wav"
+        voice.write_bytes(b"voice")
+        image_paths = [root / "first.png", root / "second.png"]
+        for image in image_paths:
+            image.write_bytes(b"image")
+        output = root / "final.mp4"
+        config = StudioConfig()
+        config.width, config.height = 64, 64
+        command = []
+        with patch("studio.assembly.probe_duration", return_value=12):
+            with patch("studio.assembly._run", side_effect=lambda value: command.extend(value)):
+                render_slideshow(
+                    image_paths,
+                    voice,
+                    output,
+                    config,
+                    title="Title",
+                    scene_texts=["one", "one two three"],
+                    scene_ids=[8, 3],
+                    video_paths={3: root / "not-present.mp4"},
+                )
+        assert "3.000000" in command
+        assert "9.000000" in command
+        filter_complex = command[command.index("-filter_complex") + 1]
+        assert "enable='lt(t,4)'" in filter_complex
+        assert "scene_text" not in filter_complex
+
+
+def test_gemini_prompt_rewrite_and_safe_fallback():
+    scenes = [{"id": 1, "text": "A story about a lighthouse.", "prompt": ""}]
+    response_body = json.dumps({
+        "candidates": [{
+            "content": {"parts": [{"text": json.dumps({"prompts": ["A lighthouse at dusk"]})}]}
+        }]
+    }).encode()
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return response_body
+
+    observed = {}
+
+    def fake_urlopen(request, timeout):
+        observed["key"] = request.get_header("X-goog-api-key")
+        observed["timeout"] = timeout
+        return FakeResponse()
+
+    with patch("studio.scriptgen.urlopen", side_effect=fake_urlopen):
+        prompts = rewrite_prompts_with_gemini(
+            scenes, "cinematic", "secret-key"
+        )
+    assert prompts == ["A lighthouse at dusk"]
+    assert observed == {"key": "secret-key", "timeout": 30}
+
+    logs = []
+    with patch(
+        "studio.scriptgen.urlopen",
+        side_effect=OSError("failed using secret-key"),
+    ):
+        fallback = rewrite_prompts_with_gemini(
+            scenes, "cinematic", "secret-key", log_callback=logs.append
+        )
+    assert fallback[0] == build_prompt(scenes[0], "cinematic")
+    assert "secret-key" not in logs[0]
+    assert "[REDACTED]" in logs[0]
+
+
+def test_image_settings_and_thumbnail():
+    config = StudioConfig()
+    generator = ImageGenerator(config)
+    assert generator.generation_settings() == (24, 7.0)
+    config.image_model = "z-image"
+    assert generator.generation_settings() == (9, 0.0)
+
+    with tempfile.TemporaryDirectory() as directory:
+        image_path = Path(directory) / "keyframe.png"
+        from PIL import Image
+
+        Image.new("RGB", (640, 360), "red").save(image_path)
+        thumbnail = create_thumbnail(image_path)
+        assert thumbnail.startswith(b"\xff\xd8")
+        from PIL import Image
+
+        preview = Image.open(io.BytesIO(thumbnail))
+        assert preview.format == "JPEG"
+        assert preview.size == (240, 135)
+
+
+def test_gpu_release_and_task_buttons():
+    cuda = SimpleNamespace(is_available=lambda: True, empty_cache=lambda: None)
+    torch_module = SimpleNamespace(cuda=cuda)
+    with patch.dict(sys.modules, {"torch": torch_module}):
+        with patch("studio.imagegen.gc.collect") as collect:
+            release_gpu_memory()
+            collect.assert_called_once()
+
+    class Button:
+        disabled = False
+
+    button = Button()
+    errors = []
+
+    def failing_action():
+        assert button.disabled
+        raise RuntimeError("original failure")
+
+    _run_task(
+        failing_action,
+        [button],
+        errors.append,
+    )
+    assert not button.disabled
+    assert "original failure" in errors[0]
+
+    image_generator = ImageGenerator(StudioConfig())
+    image_generator.pipe = object()
+    with patch("studio.imagegen.release_gpu_memory") as release:
+        image_generator.unload()
+    assert image_generator.pipe is None
+    release.assert_called_once()
+
+    video_generator = VideoGenerator(StudioConfig())
+    video_generator.pipeline = object()
+    with patch("studio.videogen.release_gpu_memory") as release:
+        video_generator.unload()
+    assert video_generator.pipeline is None
+    release.assert_called_once()
+
+
+def test_project_backup_and_restore():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        project = root / "project"
+        project.mkdir()
+        (project / "scenes.json").write_text("[]", encoding="utf-8")
+        archive = backup_project(project, root / "project.zip")
+        restored = root / "restored"
+        restore_project(archive, restored)
+        assert (restored / "scenes.json").read_text(encoding="utf-8") == "[]"
+
+        malicious = io.BytesIO()
+        with zipfile.ZipFile(malicious, "w") as archive_file:
+            archive_file.writestr("../escaped.txt", "bad")
+        malicious.seek(0)
+        try:
+            restore_project(malicious, root / "unsafe")
+        except ValueError as exc:
+            assert "Unsafe path" in str(exc)
+        else:
+            raise AssertionError("Unsafe ZIP path should fail.")
+        assert not (root / "escaped.txt").exists()
+
+
 def test_model_cache_path():
     with tempfile.TemporaryDirectory() as directory:
         expected = Path(directory) / "hf-cache"
@@ -46,24 +316,31 @@ def test_model_cache_path():
             assert cache_root == expected
             assert (expected / "hub").is_dir()
             assert os.environ["HF_HUB_DISABLE_XET"] == "1"
+        project_root = Path(directory) / "drive-projects"
+        with patch.dict(
+            os.environ,
+            {"STUDIO_PROJECT_ROOT": str(project_root)},
+            clear=True,
+        ):
+            assert StudioConfig(project_name="drive-test").project_root == (
+                project_root / "drive-test"
+            )
 
 
-def test_wan_dependencies_use_target_directory():
+def test_svd_clip_encoding():
+    if shutil.which("ffmpeg") is None:
+        print("SKIP: SVD clip encoding; FFmpeg not installed")
+        return
     with tempfile.TemporaryDirectory() as directory:
-        generator = WanVideoGenerator(StudioConfig())
-        generator.worker_python = Path(sys.executable)
-        generator.worker_packages = Path(directory) / "wan22-python-packages"
-        completed = subprocess.CompletedProcess([], 0, stdout="", stderr="")
-        with patch("studio.videogen.subprocess.run", return_value=completed) as run:
-            generator._ensure_worker_packages()
-            generator._ensure_worker_packages()
+        from PIL import Image
 
-        command = run.call_args.args[0]
-        assert "--target" in command
-        assert str(generator.worker_packages) in command
-        assert "ensurepip" not in command
-        assert (generator.worker_packages / ".yt-studio-wan-dependencies").is_file()
-        assert run.call_count == 1
+        output = Path(directory) / "svd-test.mp4"
+        frames = [
+            Image.new("RGB", (64, 64), color=(0, 0, 255)),
+            Image.new("RGB", (64, 64), color=(0, 255, 0)),
+        ]
+        VideoGenerator._save_video(frames, output, fps=7)
+        assert output.exists() and output.stat().st_size > 0
 
 
 def test_ffmpeg():
@@ -97,7 +374,7 @@ def test_slideshow_render():
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run([
             "ffmpeg", "-y", "-f", "lavfi",
-            "-i", "sine=frequency=440:duration=1",
+            "-i", "sine=frequency=440:duration=3",
             "-c:a", "pcm_s16le", str(voice),
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run([
@@ -109,17 +386,30 @@ def test_slideshow_render():
         config.project_name = "smoke"
         config.width = 320
         config.height = 180
-        render_slideshow([image], voice, output, config)
+        render_slideshow(
+            [image], voice, output, config, scene_texts=["A short scene."]
+        )
         assert output.exists() and output.stat().st_size > 0
-        render_slideshow([image], voice, output, config, video_paths={1: clip})
+        render_slideshow(
+            [image], voice, output, config, video_paths={1: clip},
+            scene_texts=["A short scene."],
+        )
         assert output.exists() and output.stat().st_size > 0
 
 
 if __name__ == "__main__":
     test_script_split()
     test_timestamp()
+    test_scene_duration_allocation()
+    test_caption_splitting_and_srt()
+    test_manifest_image_order_and_stale_cleanup()
+    test_render_timing_title_and_scene_ids()
+    test_gemini_prompt_rewrite_and_safe_fallback()
+    test_image_settings_and_thumbnail()
+    test_gpu_release_and_task_buttons()
+    test_project_backup_and_restore()
     test_model_cache_path()
-    test_wan_dependencies_use_target_directory()
+    test_svd_clip_encoding()
     test_ffmpeg()
     test_slideshow_render()
     print("Smoke tests passed")

@@ -6,8 +6,8 @@ YT Studio is a cloud-first notebook application for creating narrated, AI-assist
 
 1. Paste a script and optional voice recording.
 2. Split the script into scenes.
-3. Generate Z-Image or SDXL keyframes on the cloud GPU.
-4. Optionally generate Wan 2.2 clips for selected scenes.
+3. Generate SSD-1B keyframes on the cloud GPU (Z-Image and SDXL remain selectable).
+4. Optionally generate Stable Video Diffusion XT clips for selected scenes.
 5. Transcribe voice with Whisper and render the final MP4 with FFmpeg.
 6. Download the result and upload it to YouTube yourself.
 
@@ -17,8 +17,8 @@ YT Studio is a cloud-first notebook application for creating narrated, AI-assist
 studio/
   config.py       # channel, runtime, model, and rendering settings
   scriptgen.py    # scene splitting and prompt generation
-  imagegen.py     # Z-Image and SDXL keyframe backends
-  videogen.py     # optional Wan video backend
+  imagegen.py     # SSD-1B, Z-Image, and SDXL keyframe backends
+  videogen.py     # optional Stable Video Diffusion XT backend
   assembly.py     # Whisper captions and FFmpeg assembly
   panel.py        # notebook control panel
 notebooks/
@@ -33,15 +33,19 @@ tests/
 2. Create a Kaggle notebook and upload `notebooks/studio.ipynb`.
 3. Enable GPU, Internet, and a modest storage allowance.
 4. Run the setup cell. It clones or pulls the repository and starts the panel.
-5. Enter a project name and channel look, split the script, generate keyframes, select scenes for Wan animation, add voice, and render.
+5. Enter a project name and channel look, optionally add a Gemini API key to rewrite scene prompts, split the script, edit prompts or redo individual keyframes, select scenes for SVD XT animation, add voice, and render.
 
-The Wan button generates an image-to-video clip for each selected scene using the official Wan 2.2 TI2V-5B runtime. Start with one selected scene and 17 frames to test the setup, then increase the frame count for longer clips. Wan clips currently require Kaggle with both T4 GPUs enabled. The project launches Wan's native two-GPU FSDP/Ulysses inference; its attention implementation falls back to PyTorch SDPA when FlashAttention is unavailable. Two T4s provide 30 GB aggregate memory but do not behave like one 30 GB GPU. Generation may be slow or run out of memory. Keyframe-only workflow can run on a single GPU.
+The video button uses the Diffusers Stable Video Diffusion XT image-to-video pipeline. It animates the selected scene keyframe and runs on one CUDA GPU with CPU offload, so two T4s are not required. Begin with one scene and 14 or 25 frames. SVD XT is image-conditioned and does not use the scene text prompt during video generation.
 
-The Log box prints detected CUDA devices and samples `nvidia-smi` GPU utilization and memory while Wan is running. It also includes the worker log tail if generation fails. Wan's code and TI2V-5B weights are downloaded on the first clip request to the writable Kaggle cache. Wan's NumPy <2 and Transformers pins are installed into a separate writable package directory and added to the worker's `PYTHONPATH`, keeping Kaggle's main environment on NumPy 2 without relying on `venv` or `ensurepip`. The worker reuses Kaggle's installed CUDA-enabled PyTorch.
+The Log box prints the selected CUDA device, model-cache free space, and peak allocated VRAM during SVD XT generation. The SSD-1B and SVD XT fp16 weights total about 9 GB; dependencies and generated files use additional space. Diffusers downloads only the components needed by each pipeline to the writable Hugging Face cache.
+
+When switching an existing Kaggle session from Wan, inspect and remove the old partial checkpoint at `/kaggle/working/.cache/wan22-ti2v-5b` before downloading the new models. Do not delete the whole Hugging Face cache if you want to keep other downloaded models.
 
 The notebook stores Hugging Face model downloads in a writable cache under `/kaggle/working/.cache/huggingface` (or `/content/.cache/huggingface` in Colab), not the system cache.
 
-For Colab, open the notebook in Colab and enable a GPU runtime for the keyframe-only workflow. Wan clips require two visible GPUs and are not currently supported on a single-GPU Colab runtime. Save projects to Google Drive by setting `STUDIO_PROJECT_ROOT` to a Drive folder.
+Scene duration follows scene word counts, with a two-second minimum per scene; if the recording is shorter than the combined minimum, rendering reports an error. Captions are split into lines of up to seven words. Project backups are ZIP files; on Kaggle they are written to `/kaggle/working` for download.
+
+For Colab, open the notebook in Colab and enable a GPU runtime. The setup cell mounts Google Drive and defaults `STUDIO_PROJECT_ROOT` to `/content/drive/MyDrive/yt-studio-projects`. Set `STUDIO_PROJECT_ROOT` before running setup to use a different mounted Drive folder.
 
 ## No local hardware required
 
