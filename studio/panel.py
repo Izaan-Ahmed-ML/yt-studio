@@ -16,6 +16,7 @@ from .config import (
     SCENE_MODE_IMAGE_TO_VIDEO,
     SCENE_MODE_STILL,
     SCENE_MODE_TEXT_TO_VIDEO,
+    SCENE_MODE_WAN_IMAGE_TO_VIDEO,
     StudioConfig,
     backup_project,
     configure_model_cache,
@@ -97,7 +98,7 @@ def create_panel(config: StudioConfig):
         placeholder="Optional; held in memory only",
     )
     video_frames = widgets.Dropdown(
-        options=[13, 14, 25, 49, 81],
+        options=[13, 14, 25, 49, 81, 121],
         value=config.video_frames,
         description="Clip frames:",
     )
@@ -144,8 +145,8 @@ def create_panel(config: StudioConfig):
         if message.startswith("GEMINI: Connected"):
             gemini_status.value = (
                 "<b>Gemini connected; scene prompts were rewritten.</b> "
-                "They feed keyframe and Wan text-to-video generation; "
-                "SVD XT uses the keyframe only."
+                "They feed keyframe, Wan image-to-video, and Wan "
+                "text-to-video generation; SVD XT uses the keyframe only."
             )
         elif message.startswith("GEMINI:"):
             gemini_status.value = (
@@ -185,7 +186,10 @@ def create_panel(config: StudioConfig):
         return image_generator
 
     def get_video_generator(mode: str, device_id: int = 0):
-        if mode == SCENE_MODE_TEXT_TO_VIDEO:
+        if mode in {
+            SCENE_MODE_TEXT_TO_VIDEO,
+            SCENE_MODE_WAN_IMAGE_TO_VIDEO,
+        }:
             generator_key = (mode, -1)
         elif mode == SCENE_MODE_IMAGE_TO_VIDEO:
             generator_key = (mode, device_id)
@@ -193,10 +197,16 @@ def create_panel(config: StudioConfig):
             raise ValueError(f"Unsupported video generation mode: {mode}")
         video_generator = video_generators.get(generator_key)
         if video_generator is None:
-            from .videogen import VideoGenerator, WanVideoGenerator
+            from .videogen import (
+                VideoGenerator,
+                Wan22VideoGenerator,
+                WanVideoGenerator,
+            )
 
             if mode == SCENE_MODE_TEXT_TO_VIDEO:
                 video_generator = WanVideoGenerator(config)
+            elif mode == SCENE_MODE_WAN_IMAGE_TO_VIDEO:
+                video_generator = Wan22VideoGenerator(config)
             else:
                 video_generator = VideoGenerator(config, device_id=device_id)
             video_generators[generator_key] = video_generator
@@ -261,10 +271,19 @@ def create_panel(config: StudioConfig):
         }
         needs_image_to_video = SCENE_MODE_IMAGE_TO_VIDEO in active_modes
         needs_text_to_video = SCENE_MODE_TEXT_TO_VIDEO in active_modes
-        if needs_image_to_video and needs_text_to_video:
+        needs_wan_image_to_video = (
+            SCENE_MODE_WAN_IMAGE_TO_VIDEO in active_modes
+        )
+        if needs_image_to_video and (
+            needs_text_to_video or needs_wan_image_to_video
+        ):
             options = [25]
         elif needs_image_to_video:
             options = [14, 25]
+        elif needs_text_to_video and needs_wan_image_to_video:
+            options = [13, 25, 49, 81]
+        elif needs_wan_image_to_video:
+            options = [13, 25, 49, 81, 121]
         elif needs_text_to_video:
             options = [13, 25, 49, 81]
         else:
@@ -289,6 +308,13 @@ def create_panel(config: StudioConfig):
                 "it ignores the keyframe and may depict different content. "
                 "Frames must be 4*k+1.</small>"
             )
+        if mode == SCENE_MODE_WAN_IMAGE_TO_VIDEO:
+            return (
+                "<small>Wan2.2 TI2V-5B uses this approved keyframe as its "
+                "image condition. Experimental dual-GPU FP16 runtime; "
+                "downloads about 34.2 GB and requires two CUDA GPUs. "
+                "Frames must be 4*k+1.</small>"
+            )
         return (
             "<small>Uses the approved keyframe with visible slow zoom and pan."
             "</small>"
@@ -307,6 +333,7 @@ def create_panel(config: StudioConfig):
                     SCENE_MODE_STILL,
                     SCENE_MODE_IMAGE_TO_VIDEO,
                     SCENE_MODE_TEXT_TO_VIDEO,
+                    SCENE_MODE_WAN_IMAGE_TO_VIDEO,
                 }:
                     mode = SCENE_MODE_STILL
                 if scene.get("video_mode") != mode:
@@ -334,6 +361,10 @@ def create_panel(config: StudioConfig):
                         (
                             "Text-to-video (ignores keyframe)",
                             SCENE_MODE_TEXT_TO_VIDEO,
+                        ),
+                        (
+                            "Animate keyframe with Wan2.2 (dual GPU)",
+                            SCENE_MODE_WAN_IMAGE_TO_VIDEO,
                         ),
                     ],
                     value=mode,
@@ -520,8 +551,13 @@ def create_panel(config: StudioConfig):
             scene for scene in selected_scenes
             if scene.get("video_mode") == SCENE_MODE_TEXT_TO_VIDEO
         ]
+        wan_image_to_video_scenes = [
+            scene for scene in selected_scenes
+            if scene.get("video_mode") == SCENE_MODE_WAN_IMAGE_TO_VIDEO
+        ]
+        keyframe_scenes = image_to_video_scenes + wan_image_to_video_scenes
         missing = [
-            scene["id"] for scene in image_to_video_scenes
+            scene["id"] for scene in keyframe_scenes
             if not (
                 config.project_root
                 / "images"
@@ -530,7 +566,8 @@ def create_panel(config: StudioConfig):
         ]
         if missing:
             raise FileNotFoundError(
-                "Generate keyframes before SVD XT animation; missing scene(s): "
+                "Generate keyframes before image-to-video animation; "
+                "missing scene(s): "
                 + ", ".join(str(scene_id) for scene_id in missing)
             )
         import torch
@@ -610,6 +647,23 @@ def create_panel(config: StudioConfig):
                     )
                     clip = generator.generate(scene, log_callback=append_log)
                     append_log(f"Saved animated clip: {clip}")
+            finally:
+                generator.unload()
+
+        if wan_image_to_video_scenes:
+            generator = get_video_generator(SCENE_MODE_WAN_IMAGE_TO_VIDEO)
+            try:
+                append_log(
+                    "MODEL DEBUG: Starting experimental Wan2.2 TI2V-5B "
+                    "image-to-video using two CUDA GPUs. The approved "
+                    "keyframes condition the generated clips."
+                )
+                clips = generator.generate_many(
+                    wan_image_to_video_scenes,
+                    log_callback=append_log,
+                )
+                for clip in clips:
+                    append_log(f"Saved Wan2.2 keyframe-conditioned clip: {clip}")
             finally:
                 generator.unload()
         status.value = "<b>Animated clips ready</b>"

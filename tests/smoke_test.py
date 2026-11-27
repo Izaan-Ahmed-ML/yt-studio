@@ -31,6 +31,7 @@ from studio.config import (
     GEMINI_MODEL,
     SCENE_MODE_IMAGE_TO_VIDEO,
     SCENE_MODE_STILL,
+    SCENE_MODE_WAN_IMAGE_TO_VIDEO,
     StudioConfig,
     backup_project,
     configure_model_cache,
@@ -44,7 +45,11 @@ from studio.scriptgen import (
     rewrite_prompts_with_gemini,
     split_scenes,
 )
-from studio.videogen import VideoGenerator, WanVideoGenerator
+from studio.videogen import (
+    VideoGenerator,
+    Wan22VideoGenerator,
+    WanVideoGenerator,
+)
 
 
 def test_script_split():
@@ -353,7 +358,7 @@ def test_clip_tail_and_motion_probe():
                             root / "out.mp4",
                             StudioConfig(width=64, height=64),
                             video_paths={1: clip},
-                            scene_modes=[SCENE_MODE_IMAGE_TO_VIDEO],
+                            scene_modes=[SCENE_MODE_WAN_IMAGE_TO_VIDEO],
                             scene_texts=["A moving scene."],
                             music_paths=[music],
                             sfx_paths=[sfx],
@@ -979,6 +984,97 @@ def test_wan_video_generator():
     assert calls["save_args"] == (16, config.fps)
     assert len(saved_frames) == 1
     assert any("cuda:1 peak allocated VRAM" in message for message in messages)
+
+
+def test_wan22_keyframe_generator():
+    Wan22VideoGenerator.validate_frame_count(25)
+    Wan22VideoGenerator.validate_frame_count(121)
+    try:
+        Wan22VideoGenerator.validate_frame_count(14)
+    except ValueError as exc:
+        assert "4*k+1" in str(exc)
+    else:
+        raise AssertionError("Wan2.2 should reject unsupported frame counts.")
+
+    calls = {}
+    messages = []
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        project = root / "project"
+        image_dir = project / "images"
+        image_dir.mkdir(parents=True)
+        (image_dir / "scene-002.png").write_bytes(b"keyframe")
+        config = StudioConfig(
+            project_name="wan22-test",
+            video_frames=25,
+            aspect="9:16",
+        )
+        with patch.dict(
+            os.environ,
+            {"STUDIO_PROJECT_ROOT": str(root)},
+        ):
+            generator = Wan22VideoGenerator(config)
+            generator.model_path = root / "model-snapshot"
+            generator.runtime_path = root / "official-runtime"
+
+            def fake_run(command, **kwargs):
+                request_path = Path(command[command.index("--request") + 1])
+                request = json.loads(request_path.read_text(encoding="utf-8"))
+                calls["command"] = command
+                calls["request"] = request
+                for scene in request["scenes"]:
+                    output = Path(scene["output"])
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    output.write_bytes(b"clip")
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="Wan2.2 worker completed\n",
+                )
+
+            with patch("studio.videogen.subprocess.run", side_effect=fake_run):
+                clips = generator.generate_many(
+                    [{
+                        "id": 2,
+                        "seed": 77,
+                        "prompt": "A calm ocean at dawn",
+                        "text": "The sun rises over the sea.",
+                    }],
+                    log_callback=messages.append,
+                )
+                clip_bytes = clips[0].read_bytes()
+
+    scene_job = calls["request"]["scenes"][0]
+    assert clips[0].name == "scene-002.mp4"
+    assert clip_bytes == b"clip"
+    assert "A calm ocean at dawn" in scene_job["prompt"]
+    assert "The sun rises over the sea." in scene_job["prompt"]
+    assert scene_job["image"].endswith("scene-002.png")
+    assert scene_job["seed"] == 77
+    assert calls["request"]["aspect"] == "9:16"
+    assert calls["request"]["frame_count"] == 25
+    assert calls["request"]["steps"] == config.video_steps
+    assert "--nproc_per_node=2" in calls["command"]
+    assert any("Wan2.2 worker completed" in message for message in messages)
+    assert SCENE_MODE_WAN_IMAGE_TO_VIDEO == "wan_image_to_video"
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        config = StudioConfig(project_name="missing-keyframe")
+        with patch.dict(os.environ, {"STUDIO_PROJECT_ROOT": str(root)}):
+            generator = Wan22VideoGenerator(config)
+            generator.model_path = root / "snapshot"
+            generator.runtime_path = root / "runtime"
+            try:
+                generator.generate_many([{
+                    "id": 1,
+                    "seed": 1,
+                    "prompt": "A visual",
+                    "text": "",
+                }])
+            except FileNotFoundError as exc:
+                assert "scene 1" in str(exc)
+            else:
+                raise AssertionError("Missing Wan2.2 keyframe was accepted.")
 
 
 def test_svd_clip_encoding():

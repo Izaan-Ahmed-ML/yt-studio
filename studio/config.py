@@ -14,6 +14,7 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 SCENE_MODE_STILL = "still"
 SCENE_MODE_IMAGE_TO_VIDEO = "image_to_video"
 SCENE_MODE_TEXT_TO_VIDEO = "text_to_video"
+SCENE_MODE_WAN_IMAGE_TO_VIDEO = "wan_image_to_video"
 
 
 @dataclass

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import gc
+import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Sequence
@@ -431,3 +434,282 @@ class WanVideoGenerator:
         self.pipeline = None
         del pipeline
         self._clear_cuda_memory()
+
+
+class Wan22VideoGenerator:
+    model_id = "Wan-AI/Wan2.2-TI2V-5B"
+    runtime_url = "https://github.com/Wan-Video/Wan2.2.git"
+    runtime_commit = "1ea34ff48f87168174e12956e200b1d908b1c5ff"
+    max_frames = 121
+    source_fps = 24
+    minimum_model_cache_gib = 34
+
+    def __init__(self, config: Any):
+        self.config = config
+        self.model_path: Path | None = None
+        self.runtime_path: Path | None = None
+        self.log_callback: Callable[[str], None] = print
+
+    @classmethod
+    def validate_frame_count(cls, frame_count: int) -> None:
+        if (
+            frame_count < 5
+            or frame_count > cls.max_frames
+            or (frame_count - 1) % 4 != 0
+        ):
+            raise ValueError(
+                "Wan2.2 TI2V requires 5-121 frames in 4*k+1 format; "
+                f"received {frame_count}."
+            )
+
+    @staticmethod
+    def _run_git(args: list[str], cwd: Path | None = None) -> None:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(
+                f"Could not prepare the official Wan2.2 runtime "
+                f"(git {args[0]}): {detail}"
+            )
+
+    def load(self, log_callback: Callable[[str], None] = print) -> None:
+        import torch
+
+        self.log_callback = log_callback
+        if self.model_path is not None and self.runtime_path is not None:
+            return
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "Wan2.2 keyframe animation requires a CUDA GPU runtime."
+            )
+        if torch.cuda.device_count() < 2:
+            raise RuntimeError(
+                "Wan2.2 TI2V-5B requires two visible CUDA GPUs for its "
+                "experimental dual-GPU FSDP runtime."
+            )
+        for device_id in range(2):
+            props = torch.cuda.get_device_properties(device_id)
+            self.log_callback(
+                f"GPU DEBUG: Wan2.2 cuda:{device_id} = {props.name}, "
+                f"{props.total_memory / 1024**3:.1f} GiB total VRAM."
+            )
+
+        cache_root = configure_model_cache(log_callback)
+        runtime_path = (
+            cache_root
+            / "runtime"
+            / f"wan22-{self.runtime_commit[:12]}"
+        )
+        model_cache = Path(
+            os.environ.get(
+                "STUDIO_WAN22_CACHE",
+                str(cache_root / "wan22-ti2v-5b"),
+            )
+        ).expanduser()
+        model_cache.mkdir(parents=True, exist_ok=True)
+        free_gib = shutil.disk_usage(model_cache).free / 1024**3
+        self.log_callback(
+            f"MODEL DEBUG: {self.model_id} is approximately 34.2 GB; "
+            f"{free_gib:.1f} GiB free in {model_cache}."
+        )
+        if free_gib < self.minimum_model_cache_gib:
+            raise RuntimeError(
+                f"Wan2.2 TI2V-5B needs about 34.2 GB for the selective "
+                f"checkpoint download and at least "
+                f"{self.minimum_model_cache_gib} GiB free; only "
+                f"{free_gib:.1f} GiB is available at {model_cache}. "
+                "Set STUDIO_HF_HOME or STUDIO_WAN22_CACHE to a larger "
+                "temporary cloud-runtime disk."
+            )
+
+        try:
+            from huggingface_hub import snapshot_download
+        except ImportError as exc:
+            raise RuntimeError(
+                "huggingface_hub is required for Wan2.2. Run the notebook "
+                f"setup cell and restart the runtime. Original error: {exc}"
+            ) from exc
+
+        try:
+            runtime_path.parent.mkdir(parents=True, exist_ok=True)
+            if not (runtime_path / ".git").is_dir():
+                runtime_path.mkdir(parents=True, exist_ok=True)
+                self._run_git(["init"], cwd=runtime_path)
+                self._run_git(
+                    ["remote", "add", "origin", self.runtime_url],
+                    cwd=runtime_path,
+                )
+            self._run_git(
+                ["fetch", "--depth", "1", "origin", self.runtime_commit],
+                cwd=runtime_path,
+            )
+            self._run_git(["checkout", "--detach", "FETCH_HEAD"], cwd=runtime_path)
+            model_path = snapshot_download(
+                repo_id=self.model_id,
+                cache_dir=str(model_cache / "hub"),
+                allow_patterns=[
+                    "config.json",
+                    "configuration.json",
+                    "diffusion_pytorch_model*.safetensors",
+                    "diffusion_pytorch_model.safetensors.index.json",
+                    "models_t5_umt5-xxl-enc-bf16.pth",
+                    "Wan2.2_VAE.pth",
+                    "google/**",
+                ],
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not prepare Wan2.2 TI2V-5B from {self.model_id}. "
+                "Check Internet access, cache space, and dependency setup. "
+                f"Original error: {exc}"
+            ) from exc
+
+        self.runtime_path = runtime_path
+        self.model_path = Path(model_path)
+        self.log_callback(
+            "MODEL DEBUG: Official Wan2.2 runtime is ready at "
+            f"{self.runtime_path}; selected checkpoint files are cached at "
+            f"{self.model_path}."
+        )
+
+    def generate_many(
+        self,
+        scenes: Sequence[dict],
+        log_callback: Callable[[str], None] | None = None,
+    ) -> list[Path]:
+        if log_callback is not None:
+            self.log_callback = log_callback
+        if not scenes:
+            return []
+        self.validate_frame_count(int(self.config.video_frames))
+        if self.model_path is None or self.runtime_path is None:
+            self.load(self.log_callback)
+        if self.model_path is None or self.runtime_path is None:
+            raise RuntimeError("Wan2.2 TI2V runtime was not initialized.")
+
+        project_root = Path(self.config.project_root)
+        output_paths = []
+        job_scenes = []
+        for scene in scenes:
+            scene_id = int(scene["id"])
+            keyframe = (
+                project_root / "images" / f"scene-{scene_id:03d}.png"
+            ).resolve()
+            if not keyframe.is_file():
+                raise FileNotFoundError(
+                    f"Wan2.2 keyframe missing for scene {scene_id}: {keyframe}"
+                )
+            output = (
+                project_root / "clips" / f"scene-{scene_id:03d}.mp4"
+            ).resolve()
+            output.parent.mkdir(parents=True, exist_ok=True)
+            visual_prompt = str(scene.get("prompt", "")).strip()
+            scene_text = str(scene.get("text", "")).strip()
+            prompt = ". ".join(
+                part for part in (
+                    visual_prompt,
+                    f"Scene action: {scene_text}" if scene_text else "",
+                ) if part
+            )
+            if not prompt:
+                raise ValueError(
+                    f"Scene {scene_id} has no visual prompt or narration text."
+                )
+            job_scenes.append({
+                "id": scene_id,
+                "seed": int(scene["seed"]),
+                "prompt": prompt,
+                "image": str(keyframe),
+                "output": str(output),
+            })
+            output_paths.append(output)
+
+        started = time.perf_counter()
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".json",
+            prefix="yt-studio-wan22-",
+            delete=False,
+        ) as request_file:
+            request_file.write(json.dumps({
+                "model_dir": str(self.model_path),
+                "aspect": self.config.aspect,
+                "frame_count": int(self.config.video_frames),
+                "steps": int(self.config.video_steps),
+                "scenes": job_scenes,
+            }))
+            request_path = Path(request_file.name)
+
+        command = [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nnodes=1",
+            "--nproc_per_node=2",
+            "-m",
+            "studio.wan22_worker",
+            "--request",
+            str(request_path),
+            "--runtime-root",
+            str(self.runtime_path),
+            "--output-fps",
+            str(self.config.fps),
+        ]
+        env = os.environ.copy()
+        project_path = str(Path(__file__).resolve().parents[1])
+        existing_pythonpath = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join(
+            value for value in (
+                project_path,
+                existing_pythonpath,
+            ) if value
+        )
+
+        try:
+            result = subprocess.run(
+                command,
+                cwd=project_path,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            worker_output = result.stdout or ""
+            for line in worker_output.splitlines():
+                self.log_callback(line)
+            if result.returncode != 0:
+                raise RuntimeError(
+                    "Wan2.2 dual-GPU generation failed "
+                    f"(exit {result.returncode}):\n{worker_output.strip()}"
+                )
+            missing = [str(path) for path in output_paths if not path.is_file()]
+            if missing:
+                raise RuntimeError(
+                    "Wan2.2 worker completed without writing clip(s): "
+                    + ", ".join(missing)
+                )
+        except OSError as exc:
+            raise RuntimeError(
+                "Could not launch the Wan2.2 dual-GPU worker. Ensure the "
+                "notebook is running in Kaggle or Colab with PyTorch "
+                f"distributed support. Original error: {exc}"
+            ) from exc
+        finally:
+            request_path.unlink(missing_ok=True)
+
+        self.log_callback(
+            f"CLIP SUMMARY: Wan2.2 generated {len(output_paths)} "
+            f"keyframe-conditioned clip(s) in {time.perf_counter() - started:.1f}s."
+        )
+        return output_paths
+
+    def unload(self) -> None:
+        gc.collect()
