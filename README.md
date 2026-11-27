@@ -33,15 +33,17 @@ tests/
 2. Create a Kaggle notebook and upload `notebooks/studio.ipynb`.
 3. Enable GPU, Internet, and a modest storage allowance.
 4. Run the setup cell. It clones or pulls the repository and starts the panel.
-5. Enter a project name and channel look, optionally add a Gemini API key to rewrite scene prompts, split the script, edit prompts or redo individual keyframes, select scenes for SVD XT animation, add voice, and render.
+5. Enter a project name and channel look, optionally add a Gemini API key to rewrite scene prompts, split the script, edit prompts or redo individual keyframes, select scenes for SVD XT animation, add voice, and render. Gemini uses the configured default model; set `STUDIO_GEMINI_MODEL` to override it.
 
-The video button uses the Diffusers Stable Video Diffusion XT image-to-video pipeline. It animates the selected scene keyframe and runs on one CUDA GPU with CPU offload, so two T4s are not required. Begin with one scene and 14 or 25 frames. SVD XT is image-conditioned and does not use the scene text prompt during video generation.
+The video button uses the Diffusers Stable Video Diffusion XT image-to-video pipeline. It animates each selected scene keyframe and runs one pipeline per CUDA GPU with CPU offload. Different scene clips are distributed across available GPUs; two T4s improve multi-scene throughput but their VRAM is not combined. A single clip still runs on one GPU. Begin with one scene and 14 or 25 frames. SVD XT is image-conditioned and does not use the scene text prompt during video generation.
+
+SVD XT generates at 7 fps. FFmpeg motion-interpolates clips to the project's 24 fps output for smoother playback, adding CPU post-processing time.
 
 The Log box prints the selected CUDA device, model-cache free space, and peak allocated VRAM during SVD XT generation. The SSD-1B and SVD XT fp16 weights total about 9 GB; dependencies and generated files use additional space. Diffusers downloads only the components needed by each pipeline to the writable Hugging Face cache.
 
 When switching an existing Kaggle session from Wan, inspect and remove the old partial checkpoint at `/kaggle/working/.cache/wan22-ti2v-5b` before downloading the new models. Do not delete the whole Hugging Face cache if you want to keep other downloaded models.
 
-The notebook stores Hugging Face model downloads in a writable cache under `/kaggle/working/.cache/huggingface` (or `/content/.cache/huggingface` in Colab), not the system cache.
+On Kaggle, the Hugging Face cache uses `/tmp/hf-cache` when `/tmp` has more than 25 GiB free; otherwise it falls back to `/kaggle/working/.cache/huggingface` and logs a warning. Colab uses `/content/.cache/huggingface`. Set `STUDIO_HF_HOME` to override the cache location.
 
 Scene duration follows scene word counts, with a two-second minimum per scene; if the recording is shorter than the combined minimum, rendering reports an error. Captions are split into lines of up to seven words. Project backups are ZIP files; on Kaggle they are written to `/kaggle/working` for download.
 

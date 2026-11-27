@@ -8,6 +8,7 @@ import sys
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,13 +24,14 @@ from studio.assembly import (
     whisper_subtitles,
 )
 from studio.config import (
+    GEMINI_MODEL,
     StudioConfig,
     backup_project,
     configure_model_cache,
     restore_project,
 )
 from studio.imagegen import ImageGenerator, create_thumbnail, release_gpu_memory
-from studio.panel import _run_task
+from studio.panel import _partition_scenes_by_device, _run_task
 from studio.scriptgen import (
     build_prompt,
     rewrite_prompts_with_gemini,
@@ -174,14 +176,16 @@ def test_render_timing_title_and_scene_ids():
 
 
 def test_gemini_prompt_rewrite_and_safe_fallback():
-    scenes = [{"id": 1, "text": "A story about a lighthouse.", "prompt": ""}]
-    response_body = json.dumps({
-        "candidates": [{
-            "content": {"parts": [{"text": json.dumps({"prompts": ["A lighthouse at dusk"]})}]}
-        }]
-    }).encode()
+    scenes = [
+        {"id": 1, "text": "A lighthouse guides ships.", "prompt": ""},
+        {"id": 2, "text": "The storm clears at dawn.", "prompt": ""},
+    ]
 
     class FakeResponse:
+        def __init__(self, body, status=200):
+            self.body = body
+            self.status = status
+
         def __enter__(self):
             return self
 
@@ -189,33 +193,165 @@ def test_gemini_prompt_rewrite_and_safe_fallback():
             return None
 
         def read(self):
-            return response_body
+            return self.body
 
-    observed = {}
+    def response_for(prompts):
+        body = json.dumps({
+            "candidates": [{
+                "content": {"parts": [{"text": json.dumps(prompts)}]}
+            }]
+        }).encode()
+        return FakeResponse(body)
+
+    observed = []
 
     def fake_urlopen(request, timeout):
-        observed["key"] = request.get_header("X-goog-api-key")
-        observed["timeout"] = timeout
-        return FakeResponse()
+        observed.append(request)
+        assert timeout == 30
+        return response_for(["A lighthouse at dusk", "A calm sunrise"])
 
-    with patch("studio.scriptgen.urlopen", side_effect=fake_urlopen):
-        prompts = rewrite_prompts_with_gemini(
-            scenes, "cinematic", "secret-key"
-        )
-    assert prompts == ["A lighthouse at dusk"]
-    assert observed == {"key": "secret-key", "timeout": 30}
+    with patch.dict(
+        os.environ,
+        {"STUDIO_GEMINI_MODEL": "gemini-test-override"},
+    ):
+        with patch("studio.scriptgen.urlopen", side_effect=fake_urlopen):
+            prompts = rewrite_prompts_with_gemini(
+                scenes,
+                "cinematic style",
+                "secret-key",
+                script="Full original narration appears here.",
+            )
+    assert GEMINI_MODEL == "gemini-3.5-flash-lite"
+    assert prompts == ["A lighthouse at dusk", "A calm sunrise"]
+    assert len(observed) == 1
+    request = observed[0]
+    assert request.method == "POST"
+    assert request.full_url.endswith(
+        "/models/gemini-test-override:generateContent"
+    )
+    assert "secret-key" not in request.full_url
+    assert request.get_header("X-goog-api-key") == "secret-key"
+    request_body = json.loads(request.data)
+    assert request_body["contents"][-1]["role"] == "user"
+    prompt_context = request_body["contents"][-1]["parts"][0]["text"]
+    assert "Full original narration appears here." in prompt_context
+    assert "Chosen style: cinematic style" in prompt_context
+    assert request_body["generationConfig"]["responseMimeType"] == (
+        "application/json"
+    )
 
-    logs = []
+    with patch.dict(os.environ, {}, clear=True):
+        with patch("studio.scriptgen.urlopen", side_effect=fake_urlopen):
+            default_prompts = rewrite_prompts_with_gemini(
+                scenes,
+                "cinematic style",
+                "secret-key",
+            )
+    assert default_prompts == prompts
+    assert observed[1].full_url.endswith(
+        f"/models/{GEMINI_MODEL}:generateContent"
+    )
+
+    fallback = [build_prompt(scene, "cinematic style") for scene in scenes]
+    mismatch_logs = []
+    mismatch_responses = [
+        response_for(["Only one prompt"]),
+        response_for(["Still only one"]),
+    ]
     with patch(
         "studio.scriptgen.urlopen",
-        side_effect=OSError("failed using secret-key"),
-    ):
-        fallback = rewrite_prompts_with_gemini(
-            scenes, "cinematic", "secret-key", log_callback=logs.append
+        side_effect=mismatch_responses,
+    ) as mocked_urlopen:
+        mismatch_result = rewrite_prompts_with_gemini(
+            scenes,
+            "cinematic style",
+            "secret-key",
+            log_callback=mismatch_logs.append,
+            script="Full script",
         )
-    assert fallback[0] == build_prompt(scenes[0], "cinematic")
-    assert "secret-key" not in logs[0]
-    assert "[REDACTED]" in logs[0]
+    assert mismatch_result == fallback
+    assert mocked_urlopen.call_count == 2
+    assert any("retrying once" in message for message in mismatch_logs)
+
+    not_found = HTTPError(
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent",
+        404,
+        "Not Found",
+        None,
+        io.BytesIO(b'{"error":"unknown model"}'),
+    )
+    models_response = FakeResponse(json.dumps({
+        "models": [
+            {
+                "name": f"models/{GEMINI_MODEL}",
+                "supportedGenerationMethods": ["generateContent"],
+            },
+            {
+                "name": "models/gemini-image",
+                "supportedGenerationMethods": ["generateContent"],
+            },
+        ]
+    }).encode())
+    not_found_logs = []
+    model_requests = []
+    model_responses = iter((not_found, models_response))
+
+    def fake_model_lookup(request, timeout):
+        assert timeout == 30
+        model_requests.append(request)
+        return next(model_responses)
+
+    with patch(
+        "studio.scriptgen.urlopen",
+        side_effect=fake_model_lookup,
+    ):
+        not_found_result = rewrite_prompts_with_gemini(
+            scenes,
+            "cinematic style",
+            "secret-key",
+            log_callback=not_found_logs.append,
+        )
+    assert not_found_result == fallback
+    assert any(
+        "HTTP 404" in message and "unknown model" in message
+        for message in not_found_logs
+    )
+    assert any(
+        f"models/{GEMINI_MODEL}" in message for message in not_found_logs
+    )
+    assert len(model_requests) == 2
+    assert model_requests[1].method == "GET"
+    assert model_requests[1].full_url.endswith("/v1beta/models")
+    assert "secret-key" not in model_requests[1].full_url
+    assert model_requests[1].get_header("X-goog-api-key") == "secret-key"
+
+    rate_limited = HTTPError(
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent",
+        429,
+        "Too Many Requests",
+        None,
+        io.BytesIO(b'{"error":"quota"}'),
+    )
+    rate_logs = []
+    with patch("studio.scriptgen.urlopen", side_effect=rate_limited):
+        rate_result = rewrite_prompts_with_gemini(
+            scenes,
+            "cinematic style",
+            "secret-key",
+            log_callback=rate_logs.append,
+        )
+    assert rate_result == fallback
+    assert any(
+        "HTTP 429" in message
+        and "quota" in message
+        and "rate limit or quota reached; using default prompts" in message
+        for message in rate_logs
+    )
+    assert all("secret-key" not in message for message in (
+        mismatch_logs + not_found_logs + rate_logs
+    ))
 
 
 def test_image_settings_and_thumbnail():
@@ -278,6 +414,19 @@ def test_gpu_release_and_task_buttons():
         video_generator.unload()
     assert video_generator.pipeline is None
     release.assert_called_once()
+
+
+def test_scene_jobs_are_distributed_across_gpus():
+    scenes = [{"id": scene_id} for scene_id in range(1, 5)]
+    assigned = _partition_scenes_by_device(scenes, [0, 1])
+    assert [scene["id"] for scene in assigned[0]] == [1, 3]
+    assert [scene["id"] for scene in assigned[1]] == [2, 4]
+    try:
+        _partition_scenes_by_device(scenes, [])
+    except ValueError as exc:
+        assert "CUDA device" in str(exc)
+    else:
+        raise AssertionError("An empty CUDA device list should fail.")
 
 
 def test_project_backup_and_restore():
@@ -375,6 +524,8 @@ def test_kaggle_model_cache_selection_and_logging():
 
 
 def test_svd_pipeline_chunking_is_optional():
+    offload_devices = []
+
     def fail_chunking():
         raise RuntimeError("chunking unavailable")
 
@@ -382,8 +533,8 @@ def test_svd_pipeline_chunking_is_optional():
         def __init__(self):
             self.unet = SimpleNamespace(enable_forward_chunking=fail_chunking)
 
-        def enable_model_cpu_offload(self):
-            pass
+        def enable_model_cpu_offload(self, gpu_id):
+            offload_devices.append(gpu_id)
 
     pipeline = FakePipeline()
 
@@ -395,15 +546,14 @@ def test_svd_pipeline_chunking_is_optional():
             return pipeline
 
     def fake_device_properties(device):
-        assert device == 0
+        assert device == 1
         return SimpleNamespace(name="Test GPU", total_memory=16 * 1024**3)
 
     fake_torch = SimpleNamespace(
         cuda=SimpleNamespace(
             is_available=lambda: True,
-            current_device=lambda: 0,
             get_device_properties=fake_device_properties,
-            device_count=lambda: 1,
+            device_count=lambda: 2,
         ),
         float16="float16",
     )
@@ -426,9 +576,10 @@ def test_svd_pipeline_chunking_is_optional():
                     "studio.videogen.shutil.disk_usage",
                     return_value=SimpleNamespace(free=10 * 1024**3),
                 ):
-                    generator = VideoGenerator(StudioConfig())
+                    generator = VideoGenerator(StudioConfig(), device_id=1)
                     generator.load(messages.append)
     assert generator.pipeline is pipeline
+    assert offload_devices == [1]
     assert any(
         message.startswith("NOTE: Could not enable UNet forward chunking")
         and "chunking unavailable" in message
@@ -445,11 +596,31 @@ def test_svd_clip_encoding():
 
         output = Path(directory) / "svd-test.mp4"
         frames = [
-            Image.new("RGB", (64, 64), color=(0, 0, 255)),
-            Image.new("RGB", (64, 64), color=(0, 255, 0)),
+            Image.new(
+                "RGB",
+                (64, 64),
+                color=((index * 30) % 255, (index * 50) % 255, (index * 70) % 255),
+            )
+            for index in range(8)
         ]
-        VideoGenerator._save_video(frames, output, fps=7)
+        VideoGenerator._save_video(
+            frames, output, fps=7, output_fps=24
+        )
         assert output.exists() and output.stat().st_size > 0
+        if shutil.which("ffprobe") is not None:
+            frame_rate = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=r_frame_rate,nb_frames",
+                    "-of", "json", str(output),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                text=True,
+            ).stdout
+            stream = json.loads(frame_rate)["streams"][0]
+            assert stream["r_frame_rate"] == "24/1"
+            assert stream["nb_frames"] == "28"
 
 
 def test_ffmpeg():

@@ -10,6 +10,9 @@ import warnings
 import zipfile
 
 
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+
 @dataclass
 class StudioConfig:
     project_name: str = "my-first-video"

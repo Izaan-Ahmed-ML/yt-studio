@@ -1,6 +1,8 @@
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
 import secrets
+from threading import Lock
 from typing import Any, Callable, Sequence
 
 from .assembly import (
@@ -35,6 +37,18 @@ def _run_task(
     finally:
         for button in buttons:
             button.disabled = False
+
+
+def _partition_scenes_by_device(
+    scenes: list[dict],
+    device_ids: Sequence[int],
+) -> dict[int, list[dict]]:
+    if not device_ids:
+        raise ValueError("At least one CUDA device is required.")
+    return {
+        device_id: scenes[index::len(device_ids)]
+        for index, device_id in enumerate(device_ids)
+    }
 
 
 def create_panel(config: StudioConfig):
@@ -80,6 +94,7 @@ def create_panel(config: StudioConfig):
     log = widgets.Output(
         layout=widgets.Layout(width="100%", height="180px", border="1px solid #bbb")
     )
+    log_lock = Lock()
     status = widgets.HTML(value="<b>Ready</b>")
     scenes = []
     scene_widgets = {}
@@ -87,7 +102,7 @@ def create_panel(config: StudioConfig):
     task_buttons = []
     image_generator = None
     image_generator_model = None
-    video_generator = None
+    video_generators: dict[int, Any] = {}
     voice_upload = widgets.FileUpload(
         accept=".wav,.mp3,.m4a,.ogg",
         multiple=False,
@@ -101,8 +116,9 @@ def create_panel(config: StudioConfig):
     )
 
     def append_log(message: str) -> None:
-        with log:
-            print(message)
+        with log_lock:
+            with log:
+                print(message)
 
     def run_task(action: Callable[[], None]) -> None:
         _run_task(action, task_buttons, append_log)
@@ -112,7 +128,7 @@ def create_panel(config: StudioConfig):
             image_generator.unload()
 
     def release_video_generator() -> None:
-        if video_generator is not None:
+        for video_generator in video_generators.values():
             video_generator.unload()
 
     def release_generators() -> None:
@@ -132,12 +148,13 @@ def create_panel(config: StudioConfig):
             image_generator_model = config.image_model
         return image_generator
 
-    def get_video_generator():
-        nonlocal video_generator
+    def get_video_generator(device_id: int = 0):
+        video_generator = video_generators.get(device_id)
         if video_generator is None:
             from .videogen import VideoGenerator
 
-            video_generator = VideoGenerator(config)
+            video_generator = VideoGenerator(config, device_id=device_id)
+            video_generators[device_id] = video_generator
         return video_generator
 
     def save_config(_=None):
@@ -308,6 +325,7 @@ def create_panel(config: StudioConfig):
                 config.look,
                 api_key,
                 log_callback=append_log,
+                script=script.value,
             )
             for scene, prompt in zip(scenes, prompts):
                 scene["prompt"] = prompt
@@ -356,27 +374,60 @@ def create_panel(config: StudioConfig):
                 "Generate keyframes before SVD XT animation; missing scene(s): "
                 + ", ".join(str(scene_id) for scene_id in missing)
             )
+        import torch
+
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "SVD XT video generation requires a CUDA GPU runtime."
+            )
         release_image_generator()
-        generator = get_video_generator()
-        try:
-            generator.load(log_callback=append_log)
-            for scene in selected_scenes:
-                keyframe = (
-                    config.project_root
-                    / "images"
-                    / f"scene-{scene['id']:03d}.png"
-                )
-                append_log(
-                    f"Generating SVD XT clip for scene {scene['id']} "
-                    f"({config.video_frames} frames)..."
-                )
-                clip = generator.generate(
-                    scene, keyframe, log_callback=append_log
-                )
-                append_log(f"Saved animated clip: {clip}")
-            status.value = "<b>Animated clips ready</b>"
-        finally:
-            generator.unload()
+        worker_count = min(
+            torch.cuda.device_count(),
+            len(selected_scenes),
+        )
+        if worker_count < 1:
+            raise RuntimeError("No CUDA devices are available for SVD XT.")
+        device_ids = list(range(worker_count))
+        assignments = _partition_scenes_by_device(selected_scenes, device_ids)
+        append_log(
+            "MODEL DEBUG: Generating clips across "
+            + ", ".join(f"cuda:{device_id}" for device_id in device_ids)
+            + "."
+        )
+        device_generators = {
+            device_id: get_video_generator(device_id)
+            for device_id in device_ids
+        }
+
+        def generate_on_device(device_id: int, device_scenes: list[dict]) -> None:
+            generator = device_generators[device_id]
+            try:
+                generator.load(log_callback=append_log)
+                for scene in device_scenes:
+                    keyframe = (
+                        config.project_root
+                        / "images"
+                        / f"scene-{scene['id']:03d}.png"
+                    )
+                    append_log(
+                        f"Generating SVD XT clip for scene {scene['id']} "
+                        f"({config.video_frames} frames) on cuda:{device_id}..."
+                    )
+                    clip = generator.generate(
+                        scene, keyframe, log_callback=append_log
+                    )
+                    append_log(f"Saved animated clip: {clip}")
+            finally:
+                generator.unload()
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(generate_on_device, device_id, device_scenes)
+                for device_id, device_scenes in assignments.items()
+            ]
+            for future in as_completed(futures):
+                future.result()
+        status.value = "<b>Animated clips ready</b>"
 
     def render_action() -> None:
         save_config()

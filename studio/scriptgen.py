@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from typing import Callable
+
+from .config import GEMINI_MODEL
 
 
 def split_scenes(
@@ -91,59 +95,151 @@ def rewrite_prompts_with_gemini(
     look: str,
     api_key: str,
     log_callback: Callable[[str], None] | None = None,
+    script: str | None = None,
 ) -> list[str]:
     fallback = [build_prompt(scene, look) for scene in scenes]
     key = api_key.strip()
     if not key:
         return fallback
 
-    payload = {
-        "contents": [{
-            "parts": [{
-                "text": (
-                    "Rewrite each narration scene as one concise visual image "
-                    "generation prompt for a cinematic video keyframe. Describe "
-                    "visible subjects, setting, composition, and lighting. Do "
-                    "not include narration, text, captions, or explanations. "
-                    "Return only JSON with a prompts array, in the same order "
-                    f"as the scenes. Visual style: {look}. Scenes: "
-                    + json.dumps([
-                        {"id": scene["id"], "text": scene["text"]}
-                        for scene in scenes
-                    ], ensure_ascii=False)
+    def log(message: str) -> None:
+        if log_callback is not None:
+            log_callback(message.replace(key, "[REDACTED]"))
+
+    def send(request: Request) -> tuple[int, str]:
+        try:
+            with urlopen(request, timeout=30) as response:
+                status = getattr(response, "status", None)
+                if status is None:
+                    status = response.getcode()
+                body = response.read().decode("utf-8", errors="replace")
+                return status, body
+        except HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", errors="replace")
+
+    def log_available_models() -> None:
+        request = Request(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": key},
+            method="GET",
+        )
+        try:
+            status, body = send(request)
+            if status != 200:
+                log(
+                    "Gemini model listing HTTP "
+                    f"{status}: {body}"
                 )
-            }]
-        }],
-        "generationConfig": {"responseMimeType": "application/json"},
-    }
-    request = Request(
+                return
+            models = json.loads(body).get("models", [])
+            model_ids = [
+                model["name"] for model in models
+                if "generateContent" in model.get(
+                    "supportedGenerationMethods", []
+                )
+                and "flash" in model.get("name", "").lower()
+            ]
+            log(
+                "Available flash models supporting generateContent: "
+                + (", ".join(model_ids) if model_ids else "none found")
+            )
+        except Exception as exc:
+            log(f"Could not list Gemini models: {exc}")
+
+    source_script = script if script is not None else "\n".join(
+        scene["text"] for scene in scenes
+    )
+    prompt_text = (
+        f"Create exactly {len(scenes)} short visual prompts, one per scene, "
+        "in the same order. Return only a JSON array of strings, not an object. "
+        "Each prompt must be at most 40 words and describe a visual direction "
+        "for an image keyframe. Include no on-screen text, real people's "
+        "names, logos, narration, captions, or explanations.\n"
+        f"Chosen style: {look}\n"
+        f"Full script:\n{source_script}\n"
+        "Scene list in order:\n"
+        + json.dumps([
+            {"id": scene["id"], "text": scene["text"]}
+            for scene in scenes
+        ], ensure_ascii=False)
+    )
+    model = os.environ.get("STUDIO_GEMINI_MODEL", GEMINI_MODEL).strip()
+    if not model:
+        model = GEMINI_MODEL
+    url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        "gemini-2.0-flash:generateContent",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": key,
-        },
-        method="POST",
+        f"{model}:generateContent"
     )
     try:
-        with urlopen(request, timeout=30) as response:
-            response_data = json.loads(response.read().decode("utf-8"))
-        generated_text = response_data["candidates"][0]["content"]["parts"][0]["text"]
-        result = json.loads(generated_text)
-        prompts = result.get("prompts") if isinstance(result, dict) else None
-        if (
-            not isinstance(prompts, list)
-            or len(prompts) != len(scenes)
-            or any(not isinstance(prompt, str) or not prompt.strip() for prompt in prompts)
-        ):
-            raise ValueError("Gemini returned an invalid prompts array.")
-        return [prompt.strip() for prompt in prompts]
-    except Exception as exc:
-        if log_callback is not None:
-            detail = str(exc).replace(key, "[REDACTED]")
-            log_callback(
-                "Gemini prompt rewrite failed; using the default prompts. "
-                f"Original error: {detail}"
+        for attempt in range(2):
+            retry_text = ""
+            if attempt:
+                retry_text = (
+                    f"\nCorrection: return exactly {len(scenes)} strings, "
+                    "one for each scene, in a JSON array."
+                )
+            payload = {
+                "contents": [{
+                    "role": "user",
+                    "parts": [{"text": prompt_text + retry_text}],
+                }],
+                "generationConfig": {"responseMimeType": "application/json"},
+            }
+            request = Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": key,
+                },
+                method="POST",
             )
-        return fallback
+            status, body = send(request)
+            if status != 200:
+                message = f"Gemini prompt request HTTP {status}: {body}"
+                if status == 429:
+                    message += (
+                        "; rate limit or quota reached; using default prompts"
+                    )
+                else:
+                    message += "; using default prompts"
+                log(message)
+                if status == 404:
+                    log_available_models()
+                return fallback
+
+            response_data = json.loads(body)
+            generated_text = response_data["candidates"][0]["content"][
+                "parts"
+            ][0]["text"]
+            prompts = json.loads(generated_text)
+            if not isinstance(prompts, list):
+                raise ValueError("Gemini response must be a JSON array.")
+            if len(prompts) != len(scenes):
+                if attempt == 0:
+                    log(
+                        f"Gemini returned {len(prompts)} prompts for "
+                        f"{len(scenes)} scenes; retrying once."
+                    )
+                    continue
+                log(
+                    f"Gemini returned {len(prompts)} prompts for "
+                    f"{len(scenes)} scenes after retry; using default prompts."
+                )
+                return fallback
+            if any(
+                not isinstance(prompt, str)
+                or not prompt.strip()
+                or len(prompt.split()) > 40
+                for prompt in prompts
+            ):
+                raise ValueError(
+                    "Gemini returned an empty or over-40-word visual prompt."
+                )
+            return [prompt.strip() for prompt in prompts]
+    except Exception as exc:
+        log(
+            "Gemini prompt rewrite failed; using the default prompts. "
+            f"Original error: {exc}"
+        )
+    return fallback
