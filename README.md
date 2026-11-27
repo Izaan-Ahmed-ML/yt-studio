@@ -7,7 +7,7 @@ YT Studio is a cloud-first notebook application for creating narrated, AI-assist
 1. Paste a script and optional voice recording.
 2. Split the script into scenes.
 3. Generate SSD-1B keyframes on the cloud GPU (Z-Image and SDXL remain selectable).
-4. Optionally generate Stable Video Diffusion XT clips for selected scenes.
+4. Optionally generate Wan2.1 text-to-video or SVD XT image-to-video clips for selected scenes.
 5. Transcribe voice with Whisper and render the final MP4 with FFmpeg.
 6. Download the result and upload it to YouTube yourself.
 
@@ -18,7 +18,7 @@ studio/
   config.py       # channel, runtime, model, and rendering settings
   scriptgen.py    # scene splitting and prompt generation
   imagegen.py     # SSD-1B, Z-Image, and SDXL keyframe backends
-  videogen.py     # optional Stable Video Diffusion XT backend
+  videogen.py     # Wan2.1 text-to-video and SVD XT image-to-video backends
   assembly.py     # Whisper captions and FFmpeg assembly
   panel.py        # notebook control panel
 notebooks/
@@ -33,15 +33,15 @@ tests/
 2. Create a Kaggle notebook and upload `notebooks/studio.ipynb`.
 3. Enable GPU, Internet, and a modest storage allowance.
 4. Run the setup cell. It clones or pulls the repository and starts the panel.
-5. Enter a project name and channel look, optionally add a Gemini API key to rewrite scene prompts, split the script, edit prompts or redo individual keyframes, select scenes for SVD XT animation, add voice, and render. Gemini uses the configured default model; set `STUDIO_GEMINI_MODEL` to override it.
+5. Enter a project name and channel look, optionally add a Gemini API key to rewrite scene prompts, split the script, edit prompts or redo individual keyframes, select a video model and scenes to animate, add voice, and render. Gemini uses the configured default model; set `STUDIO_GEMINI_MODEL` to override it.
 
-The video button uses the Diffusers Stable Video Diffusion XT image-to-video pipeline. It animates each selected scene keyframe and runs one pipeline per CUDA GPU with CPU offload. Different scene clips are distributed across available GPUs; two T4s improve multi-scene throughput but their VRAM is not combined. A single clip still runs on one GPU. Begin with one scene and 14 or 25 frames. SVD XT is image-conditioned and does not use the scene text prompt during video generation.
+Wan2.1 T2V 1.3B is the default Diffusers video model. It generates clips from each scene's visual prompt and narration text, uses FP16, and balances pipeline components across available CUDA GPUs. It is text-to-video and does not condition on the keyframe. Start with 25 frames; Wan frame counts must be in `4*k+1` format.
 
-SVD XT generates at 7 fps. FFmpeg motion-interpolates clips to the project's 24 fps output for smoother playback, adding CPU post-processing time.
+SVD XT remains selectable for image-to-video generation from each scene keyframe. It runs one pipeline per CUDA GPU with CPU offload; two T4s improve multi-scene throughput but their VRAM is not combined. Begin with 14 or 25 frames. SVD XT does not use the scene text prompt during video generation.
 
-The Log box prints the selected CUDA device, model-cache free space, and peak allocated VRAM during SVD XT generation. The SSD-1B and SVD XT fp16 weights total about 9 GB; dependencies and generated files use additional space. Diffusers downloads only the components needed by each pipeline to the writable Hugging Face cache.
+Both backends encode clips with FFmpeg and motion-interpolate to the project's 24 fps output. The Log box prints model-cache free space and peak allocated VRAM. Diffusers downloads only the required model components to the writable Hugging Face cache.
 
-When switching an existing Kaggle session from Wan, inspect and remove the old partial checkpoint at `/kaggle/working/.cache/wan22-ti2v-5b` before downloading the new models. Do not delete the whole Hugging Face cache if you want to keep other downloaded models.
+If an earlier Wan2.2 attempt left a partial checkpoint at `/kaggle/working/.cache/wan22-ti2v-5b`, remove only that folder if you need the space. Do not delete the whole Hugging Face cache if you want to keep other downloaded models.
 
 On Kaggle, the Hugging Face cache uses `/tmp/hf-cache` when `/tmp` has more than 25 GiB free; otherwise it falls back to `/kaggle/working/.cache/huggingface` and logs a warning. Colab uses `/content/.cache/huggingface`. Set `STUDIO_HF_HOME` to override the cache location.
 

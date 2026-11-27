@@ -6,5 +6,7 @@ torchvision>=0.19
 diffusers>=0.35.1
 transformers>=4.44
 accelerate>=0.33
+huggingface_hub>=0.34
+ftfy>=6.1
 safetensors>=0.4
 openai-whisper>=20240930

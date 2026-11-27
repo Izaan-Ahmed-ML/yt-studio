@@ -12,6 +12,8 @@ from .assembly import (
 )
 from .config import (
     StudioConfig,
+    VIDEO_MODEL_SVD,
+    VIDEO_MODEL_WAN,
     backup_project,
     configure_model_cache,
     restore_project,
@@ -69,13 +71,24 @@ def create_panel(config: StudioConfig):
         value=config.image_model,
         description="Model:",
     )
+    video_model = widgets.Dropdown(
+        options=[
+            ("Wan2.1 T2V 1.3B (prompt-to-video)", VIDEO_MODEL_WAN),
+            ("SVD XT (keyframe image-to-video)", VIDEO_MODEL_SVD),
+        ],
+        value=config.video_model,
+        description="Video model:",
+    )
+    video_model_help = widgets.HTML()
     gemini_key = widgets.Password(
         value="",
         description="Gemini key:",
         placeholder="Optional; held in memory only",
     )
     video_frames = widgets.Dropdown(
-        options=[14, 25], value=config.video_frames, description="Clip frames:"
+        options=[13, 14, 25, 49, 81],
+        value=config.video_frames,
+        description="Clip frames:",
     )
     video_steps = widgets.IntSlider(
         value=config.video_steps,
@@ -85,6 +98,25 @@ def create_panel(config: StudioConfig):
         description="Video steps:",
         continuous_update=False,
     )
+
+    def update_video_model_help(_=None) -> None:
+        if video_model.value == VIDEO_MODEL_WAN:
+            options = [13, 25, 49, 81]
+            video_model_help.value = (
+                "<small>Wan generates from the scene prompt and text; it does "
+                "not use the keyframe. Frames must be 4*k+1.</small>"
+            )
+        else:
+            options = [14, 25]
+            video_model_help.value = (
+                "<small>SVD XT animates the scene keyframe image.</small>"
+            )
+        video_frames.options = options
+        if video_frames.value not in options:
+            video_frames.value = 25
+
+    video_model.observe(update_video_model_help, names="value")
+    update_video_model_help()
     script = widgets.Textarea(
         value="",
         placeholder="Paste your narration script here...",
@@ -130,6 +162,7 @@ def create_panel(config: StudioConfig):
     def release_video_generator() -> None:
         for video_generator in video_generators.values():
             video_generator.unload()
+        video_generators.clear()
 
     def release_generators() -> None:
         release_image_generator()
@@ -149,36 +182,70 @@ def create_panel(config: StudioConfig):
         return image_generator
 
     def get_video_generator(device_id: int = 0):
-        video_generator = video_generators.get(device_id)
+        if config.video_model == VIDEO_MODEL_WAN:
+            generator_key = -1
+        elif config.video_model == VIDEO_MODEL_SVD:
+            generator_key = device_id
+        else:
+            raise ValueError(f"Unsupported video model: {config.video_model}")
+        video_generator = video_generators.get(generator_key)
         if video_generator is None:
-            from .videogen import VideoGenerator
+            from .videogen import VideoGenerator, WanVideoGenerator
 
-            video_generator = VideoGenerator(config, device_id=device_id)
-            video_generators[device_id] = video_generator
+            if config.video_model == VIDEO_MODEL_WAN:
+                video_generator = WanVideoGenerator(config)
+            else:
+                video_generator = VideoGenerator(config, device_id=device_id)
+            video_generators[generator_key] = video_generator
         return video_generator
 
     def save_config(_=None):
         nonlocal image_generator, image_generator_model
         previous_model = config.image_model
+        previous_video_model = config.video_model
         config.project_name = project.value.strip() or "untitled"
         config.look = look.value.strip()
         config.aspect = aspect.value
         config.image_model = model.value
+        config.video_model = video_model.value
         config.video_frames = video_frames.value
         config.video_steps = video_steps.value
+        config.apply_aspect()
+        root = config.project_root
+        root.mkdir(parents=True, exist_ok=True)
+        config_path = root / "config.json"
+        stored_video_model = VIDEO_MODEL_SVD
+        if config_path.is_file():
+            stored_config = json.loads(config_path.read_text(encoding="utf-8"))
+            stored_video_model = stored_config.get(
+                "video_model", VIDEO_MODEL_SVD
+            )
         if previous_model != config.image_model:
             release_image_generator()
             image_generator = None
             image_generator_model = None
-        config.apply_aspect()
-        root = config.project_root
-        root.mkdir(parents=True, exist_ok=True)
-        (root / "config.json").write_text(
+        if (
+            previous_video_model != config.video_model
+            or stored_video_model != config.video_model
+        ):
+            release_video_generator()
+            clips_dir = config.project_root / "clips"
+            if clips_dir.is_dir():
+                removed_clips = 0
+                for clip in clips_dir.glob("scene-*.mp4"):
+                    clip.unlink()
+                    removed_clips += 1
+                if removed_clips:
+                    append_log(
+                        "Cleared clips generated by the previous video model."
+                    )
+        config_path.write_text(
             json.dumps({
                 "project_name": config.project_name,
                 "look": config.look,
                 "aspect": config.aspect,
                 "image_model": config.image_model,
+                "video_model": config.video_model,
                 "width": config.width,
                 "height": config.height,
                 "video_frames": config.video_frames,
@@ -224,7 +291,7 @@ def create_panel(config: StudioConfig):
                 )
                 animate = widgets.Checkbox(
                     value=scene.get("clip", False),
-                    description="Generate animated SVD XT clip",
+                    description="Generate animated clip",
                     indent=False,
                 )
                 animate.observe(
@@ -359,28 +426,49 @@ def create_panel(config: StudioConfig):
         selected_scenes = [scene for scene in scenes if scene.get("clip")]
         if not selected_scenes:
             raise ValueError(
-                "Select at least one scene for SVD XT animation in the Script tab."
+                "Select at least one scene for animation in the Script tab."
             )
-        missing = [
-            scene["id"] for scene in selected_scenes
-            if not (
-                config.project_root
-                / "images"
-                / f"scene-{scene['id']:03d}.png"
-            ).is_file()
-        ]
-        if missing:
-            raise FileNotFoundError(
-                "Generate keyframes before SVD XT animation; missing scene(s): "
-                + ", ".join(str(scene_id) for scene_id in missing)
-            )
+        if config.video_model == VIDEO_MODEL_SVD:
+            missing = [
+                scene["id"] for scene in selected_scenes
+                if not (
+                    config.project_root
+                    / "images"
+                    / f"scene-{scene['id']:03d}.png"
+                ).is_file()
+            ]
+            if missing:
+                raise FileNotFoundError(
+                    "Generate keyframes before SVD XT animation; "
+                    "missing scene(s): "
+                    + ", ".join(str(scene_id) for scene_id in missing)
+                )
         import torch
 
         if not torch.cuda.is_available():
             raise RuntimeError(
-                "SVD XT video generation requires a CUDA GPU runtime."
+                f"{config.video_model} video generation requires a CUDA GPU runtime."
             )
         release_image_generator()
+
+        if config.video_model == VIDEO_MODEL_WAN:
+            generator = get_video_generator()
+            try:
+                generator.load(log_callback=append_log)
+                for scene in selected_scenes:
+                    append_log(
+                        f"Generating Wan2.1 T2V clip for scene {scene['id']} "
+                        f"({config.video_frames} frames)..."
+                    )
+                    clip = generator.generate(
+                        scene, log_callback=append_log
+                    )
+                    append_log(f"Saved animated clip: {clip}")
+            finally:
+                generator.unload()
+            status.value = "<b>Animated clips ready</b>"
+            return
+
         worker_count = min(
             torch.cuda.device_count(),
             len(selected_scenes),
@@ -498,7 +586,7 @@ def create_panel(config: StudioConfig):
         description="Generate keyframes", button_style="success"
     )
     clip_button = widgets.Button(
-        description="Generate SVD XT clips", button_style="success"
+        description="Generate video clips", button_style="success"
     )
     render_button = widgets.Button(description="Render video", button_style="warning")
     backup_button = widgets.Button(
@@ -525,6 +613,8 @@ def create_panel(config: StudioConfig):
         widgets.HTML("<h3>Project settings</h3>"),
         widgets.HBox([project, look]),
         widgets.HBox([aspect, model]),
+        widgets.HBox([video_model]),
+        video_model_help,
         gemini_key,
         widgets.HBox([backup_button, restore_button]),
         restore_upload,

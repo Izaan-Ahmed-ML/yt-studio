@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 import sys
 import os
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -26,6 +27,7 @@ from studio.assembly import (
 from studio.config import (
     GEMINI_MODEL,
     StudioConfig,
+    VIDEO_MODEL_WAN,
     backup_project,
     configure_model_cache,
     restore_project,
@@ -37,7 +39,7 @@ from studio.scriptgen import (
     rewrite_prompts_with_gemini,
     split_scenes,
 )
-from studio.videogen import VideoGenerator
+from studio.videogen import VideoGenerator, WanVideoGenerator
 
 
 def test_script_split():
@@ -376,7 +378,10 @@ def test_image_settings_and_thumbnail():
 
 
 def test_gpu_release_and_task_buttons():
-    cuda = SimpleNamespace(is_available=lambda: True, empty_cache=lambda: None)
+    cuda = SimpleNamespace(
+        is_available=lambda: True,
+        empty_cache=lambda: None,
+    )
     torch_module = SimpleNamespace(cuda=cuda)
     with patch.dict(sys.modules, {"torch": torch_module}):
         with patch("studio.imagegen.gc.collect") as collect:
@@ -587,6 +592,174 @@ def test_svd_pipeline_chunking_is_optional():
     )
 
 
+def test_wan_video_generator():
+    assert StudioConfig().video_model == VIDEO_MODEL_WAN
+    WanVideoGenerator.validate_frame_count(25)
+    try:
+        WanVideoGenerator.validate_frame_count(14)
+    except ValueError as exc:
+        assert "4*k+1" in str(exc)
+    else:
+        raise AssertionError("Wan should reject frame counts outside 4*k+1.")
+
+    calls = {}
+    saved_frames = []
+
+    class FakeTorchGenerator:
+        def __init__(self, device):
+            assert device == "cpu"
+
+        def manual_seed(self, seed):
+            calls["seed"] = seed
+            return self
+
+    class FakeCuda:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def device_count():
+            return 2
+
+        @staticmethod
+        def get_device_properties(device_id):
+            return SimpleNamespace(
+                name=f"Test GPU {device_id}",
+                total_memory=16 * 1024**3,
+            )
+
+        @staticmethod
+        def reset_peak_memory_stats(_device_id):
+            return None
+
+        @staticmethod
+        def synchronize(_device_id):
+            return None
+
+        @staticmethod
+        def max_memory_allocated(_device_id):
+            return 2 * 1024**3
+
+        @staticmethod
+        def device(_device_id):
+            return nullcontext()
+
+        @staticmethod
+        def empty_cache():
+            return None
+
+    fake_torch = SimpleNamespace(
+        cuda=FakeCuda,
+        float16="float16",
+        Generator=FakeTorchGenerator,
+        inference_mode=nullcontext,
+    )
+
+    class FakeVae:
+        def enable_tiling(self):
+            calls["tiling"] = True
+
+        def enable_slicing(self):
+            calls["slicing"] = True
+
+    class FakePipeline:
+        vae = FakeVae()
+        hf_device_map = {"text_encoder": 0, "transformer": 1}
+
+        @staticmethod
+        def from_pretrained(model_path, **kwargs):
+            calls["model_path"] = model_path
+            calls["load_kwargs"] = kwargs
+            return FakePipeline()
+
+        def __call__(self, **kwargs):
+            calls["inference_kwargs"] = kwargs
+            return SimpleNamespace(frames=[[object()]])
+
+    class FakeWanPipeline:
+        @staticmethod
+        def from_pretrained(model_path, **kwargs):
+            return FakePipeline.from_pretrained(model_path, **kwargs)
+
+    def fake_snapshot_download(**kwargs):
+        calls["download_kwargs"] = kwargs
+        return "wan-model-snapshot"
+
+    def fake_save_video(frames, output, fps, output_fps):
+        saved_frames.extend(frames)
+        calls["save_args"] = (fps, output_fps)
+        output.write_bytes(b"fake-video")
+
+    messages = []
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        config = StudioConfig(project_name="wan-test")
+        with patch.dict(
+            os.environ,
+            {"STUDIO_PROJECT_ROOT": str(root)},
+        ):
+            with patch.dict(
+                sys.modules,
+                {
+                    "torch": fake_torch,
+                    "diffusers": SimpleNamespace(WanPipeline=FakeWanPipeline),
+                    "huggingface_hub": SimpleNamespace(
+                        snapshot_download=fake_snapshot_download
+                    ),
+                },
+            ):
+                with patch(
+                    "studio.videogen.configure_model_cache",
+                    return_value=root,
+                ):
+                    with patch(
+                        "studio.videogen.shutil.disk_usage",
+                        return_value=SimpleNamespace(free=20 * 1024**3),
+                    ):
+                        with patch.object(
+                            VideoGenerator,
+                            "_save_video",
+                            side_effect=fake_save_video,
+                        ):
+                            generator = WanVideoGenerator(config)
+                            generator.load(messages.append)
+                            output = generator.generate(
+                                {
+                                    "id": 1,
+                                    "seed": 123,
+                                    "prompt": "A calm ocean at dawn",
+                                    "text": "The sun rises over the sea.",
+                                },
+                                log_callback=messages.append,
+                            )
+                            generator.unload()
+                            output_bytes = output.read_bytes()
+
+    assert output.name == "scene-001.mp4"
+    assert output_bytes == b"fake-video"
+    assert calls["model_path"] == "wan-model-snapshot"
+    assert calls["load_kwargs"]["dtype"] == "float16"
+    assert calls["load_kwargs"]["device_map"] == "balanced"
+    assert calls["load_kwargs"]["low_cpu_mem_usage"] is True
+    assert calls["load_kwargs"]["max_memory"] == {
+        0: "14GiB",
+        1: "14GiB",
+    }
+    assert calls["tiling"] and calls["slicing"]
+    assert calls["download_kwargs"]["repo_id"] == WanVideoGenerator.model_id
+    assert calls["download_kwargs"]["allow_patterns"]
+    inference = calls["inference_kwargs"]
+    assert "A calm ocean at dawn" in inference["prompt"]
+    assert "The sun rises over the sea." in inference["prompt"]
+    assert inference["num_frames"] == 25
+    assert inference["width"] == 832 and inference["height"] == 480
+    assert calls["seed"] == 123
+    assert calls["save_args"] == (16, config.fps)
+    assert len(saved_frames) == 1
+    assert any("cuda:1 peak allocated VRAM" in message for message in messages)
+
+
 def test_svd_clip_encoding():
     if shutil.which("ffmpeg") is None:
         print("SKIP: SVD clip encoding; FFmpeg not installed")
@@ -689,6 +862,7 @@ if __name__ == "__main__":
     test_gpu_release_and_task_buttons()
     test_project_backup_and_restore()
     test_model_cache_path()
+    test_wan_video_generator()
     test_svd_clip_encoding()
     test_ffmpeg()
     test_slideshow_render()
