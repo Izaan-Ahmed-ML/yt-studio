@@ -7,7 +7,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from typing import Callable
 
-from .config import GEMINI_MODEL
+from .config import GEMINI_MODEL, SCENE_MODE_STILL
 
 
 def split_scenes(
@@ -77,6 +77,7 @@ def make_scene(index: int, text: str) -> dict:
         "prompt": "",
         "negative_prompt": "text, logos, watermark, frame, collage, duplicate subjects",
         "clip": False,
+        "video_mode": SCENE_MODE_STILL,
         "seed": 42 + index * 100,
     }
 
@@ -196,7 +197,7 @@ def rewrite_prompts_with_gemini(
             )
             status, body = send(request)
             if status != 200:
-                message = f"Gemini prompt request HTTP {status}: {body}"
+                message = f"GEMINI: prompt request HTTP {status}: {body}"
                 if status == 429:
                     message += (
                         "; rate limit or quota reached; using default prompts"
@@ -223,7 +224,7 @@ def rewrite_prompts_with_gemini(
                     )
                     continue
                 log(
-                    f"Gemini returned {len(prompts)} prompts for "
+                    f"GEMINI: Gemini returned {len(prompts)} prompts for "
                     f"{len(scenes)} scenes after retry; using default prompts."
                 )
                 return fallback
@@ -236,10 +237,14 @@ def rewrite_prompts_with_gemini(
                 raise ValueError(
                     "Gemini returned an empty or over-40-word visual prompt."
                 )
+            log(
+                f"GEMINI: Connected; rewrote visual prompts for {len(scenes)} "
+                "scenes. Prompts are ready for model input."
+            )
             return [prompt.strip() for prompt in prompts]
     except Exception as exc:
         log(
-            "Gemini prompt rewrite failed; using the default prompts. "
+            "GEMINI: Prompt rewrite failed; using the default prompts. "
             f"Original error: {exc}"
         )
     return fallback

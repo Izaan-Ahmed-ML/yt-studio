@@ -1,8 +1,10 @@
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
+import html
 import secrets
 from threading import Lock
+import time
 from typing import Any, Callable, Sequence
 
 from .assembly import (
@@ -11,9 +13,10 @@ from .assembly import (
     load_scene_images,
 )
 from .config import (
+    SCENE_MODE_IMAGE_TO_VIDEO,
+    SCENE_MODE_STILL,
+    SCENE_MODE_TEXT_TO_VIDEO,
     StudioConfig,
-    VIDEO_MODEL_SVD,
-    VIDEO_MODEL_WAN,
     backup_project,
     configure_model_cache,
     restore_project,
@@ -59,6 +62,20 @@ def create_panel(config: StudioConfig):
 
     project = widgets.Text(value=config.project_name, description="Project:")
     look = widgets.Text(value=config.look, description="Look:")
+    video_title = widgets.Text(
+        value=config.video_title,
+        description="Video title:",
+        placeholder="Optional; leave empty for no title",
+        layout=widgets.Layout(width="70%"),
+    )
+    target_lufs = widgets.FloatSlider(
+        value=config.target_lufs,
+        min=-24.0,
+        max=-8.0,
+        step=0.5,
+        description="Target LUFS:",
+        continuous_update=False,
+    )
     aspect = widgets.Dropdown(
         options=["16:9", "9:16"], value=config.aspect, description="Aspect:"
     )
@@ -71,15 +88,9 @@ def create_panel(config: StudioConfig):
         value=config.image_model,
         description="Model:",
     )
-    video_model = widgets.Dropdown(
-        options=[
-            ("Wan2.1 T2V 1.3B (prompt-to-video)", VIDEO_MODEL_WAN),
-            ("SVD XT (keyframe image-to-video)", VIDEO_MODEL_SVD),
-        ],
-        value=config.video_model,
-        description="Video model:",
+    gemini_status = widgets.HTML(
+        value="<small>Gemini not connected; default prompts will be used.</small>"
     )
-    video_model_help = widgets.HTML()
     gemini_key = widgets.Password(
         value="",
         description="Gemini key:",
@@ -99,24 +110,6 @@ def create_panel(config: StudioConfig):
         continuous_update=False,
     )
 
-    def update_video_model_help(_=None) -> None:
-        if video_model.value == VIDEO_MODEL_WAN:
-            options = [13, 25, 49, 81]
-            video_model_help.value = (
-                "<small>Wan generates from the scene prompt and text; it does "
-                "not use the keyframe. Frames must be 4*k+1.</small>"
-            )
-        else:
-            options = [14, 25]
-            video_model_help.value = (
-                "<small>SVD XT animates the scene keyframe image.</small>"
-            )
-        video_frames.options = options
-        if video_frames.value not in options:
-            video_frames.value = 25
-
-    video_model.observe(update_video_model_help, names="value")
-    update_video_model_help()
     script = widgets.Textarea(
         value="",
         placeholder="Paste your narration script here...",
@@ -134,7 +127,7 @@ def create_panel(config: StudioConfig):
     task_buttons = []
     image_generator = None
     image_generator_model = None
-    video_generators: dict[int, Any] = {}
+    video_generators: dict[tuple[str, int], Any] = {}
     voice_upload = widgets.FileUpload(
         accept=".wav,.mp3,.m4a,.ogg",
         multiple=False,
@@ -148,6 +141,16 @@ def create_panel(config: StudioConfig):
     )
 
     def append_log(message: str) -> None:
+        if message.startswith("GEMINI: Connected"):
+            gemini_status.value = (
+                "<b>Gemini connected; scene prompts were rewritten.</b> "
+                "They feed keyframe and Wan text-to-video generation; "
+                "SVD XT uses the keyframe only."
+            )
+        elif message.startswith("GEMINI:"):
+            gemini_status.value = (
+                "<small>" + html.escape(message) + "</small>"
+            )
         with log_lock:
             with log:
                 print(message)
@@ -181,18 +184,18 @@ def create_panel(config: StudioConfig):
             image_generator_model = config.image_model
         return image_generator
 
-    def get_video_generator(device_id: int = 0):
-        if config.video_model == VIDEO_MODEL_WAN:
-            generator_key = -1
-        elif config.video_model == VIDEO_MODEL_SVD:
-            generator_key = device_id
+    def get_video_generator(mode: str, device_id: int = 0):
+        if mode == SCENE_MODE_TEXT_TO_VIDEO:
+            generator_key = (mode, -1)
+        elif mode == SCENE_MODE_IMAGE_TO_VIDEO:
+            generator_key = (mode, device_id)
         else:
-            raise ValueError(f"Unsupported video model: {config.video_model}")
+            raise ValueError(f"Unsupported video generation mode: {mode}")
         video_generator = video_generators.get(generator_key)
         if video_generator is None:
             from .videogen import VideoGenerator, WanVideoGenerator
 
-            if config.video_model == VIDEO_MODEL_WAN:
+            if mode == SCENE_MODE_TEXT_TO_VIDEO:
                 video_generator = WanVideoGenerator(config)
             else:
                 video_generator = VideoGenerator(config, device_id=device_id)
@@ -202,54 +205,34 @@ def create_panel(config: StudioConfig):
     def save_config(_=None):
         nonlocal image_generator, image_generator_model
         previous_model = config.image_model
-        previous_video_model = config.video_model
         config.project_name = project.value.strip() or "untitled"
         config.look = look.value.strip()
         config.aspect = aspect.value
         config.image_model = model.value
-        config.video_model = video_model.value
+        config.video_title = video_title.value.strip()
+        config.target_lufs = target_lufs.value
         config.video_frames = video_frames.value
         config.video_steps = video_steps.value
         config.apply_aspect()
         root = config.project_root
         root.mkdir(parents=True, exist_ok=True)
         config_path = root / "config.json"
-        stored_video_model = VIDEO_MODEL_SVD
-        if config_path.is_file():
-            stored_config = json.loads(config_path.read_text(encoding="utf-8"))
-            stored_video_model = stored_config.get(
-                "video_model", VIDEO_MODEL_SVD
-            )
         if previous_model != config.image_model:
             release_image_generator()
             image_generator = None
             image_generator_model = None
-        if (
-            previous_video_model != config.video_model
-            or stored_video_model != config.video_model
-        ):
-            release_video_generator()
-            clips_dir = config.project_root / "clips"
-            if clips_dir.is_dir():
-                removed_clips = 0
-                for clip in clips_dir.glob("scene-*.mp4"):
-                    clip.unlink()
-                    removed_clips += 1
-                if removed_clips:
-                    append_log(
-                        "Cleared clips generated by the previous video model."
-                    )
         config_path.write_text(
             json.dumps({
                 "project_name": config.project_name,
                 "look": config.look,
                 "aspect": config.aspect,
                 "image_model": config.image_model,
-                "video_model": config.video_model,
+                "video_title": config.video_title,
                 "width": config.width,
                 "height": config.height,
                 "video_frames": config.video_frames,
                 "video_steps": config.video_steps,
+                "target_lufs": config.target_lufs,
             }, indent=2),
             encoding="utf-8",
         )
@@ -271,13 +254,65 @@ def create_panel(config: StudioConfig):
 
         preview.value = create_thumbnail(image_path)
 
+    def update_video_frame_options() -> None:
+        active_modes = {
+            scene.get("video_mode", SCENE_MODE_STILL)
+            for scene in scenes
+        }
+        needs_image_to_video = SCENE_MODE_IMAGE_TO_VIDEO in active_modes
+        needs_text_to_video = SCENE_MODE_TEXT_TO_VIDEO in active_modes
+        if needs_image_to_video and needs_text_to_video:
+            options = [25]
+        elif needs_image_to_video:
+            options = [14, 25]
+        elif needs_text_to_video:
+            options = [13, 25, 49, 81]
+        else:
+            options = [13, 14, 25, 49, 81]
+        video_frames.options = options
+        if video_frames.value not in options:
+            video_frames.value = 25
+
+    def scene_mode_help(mode: str) -> str:
+        if mode == SCENE_MODE_IMAGE_TO_VIDEO:
+            return (
+                '<small>SVD XT animates this approved keyframe. It ignores '
+                'the prompt during video generation. For monetized use, '
+                '<a href="https://huggingface.co/stabilityai/'
+                'stable-video-diffusion-img2vid-xt/blob/main/LICENSE.md" '
+                'target="_blank">review Stability AI Community License, '
+                'Section III</a>.</small>'
+            )
+        if mode == SCENE_MODE_TEXT_TO_VIDEO:
+            return (
+                "<small>Wan2.1 text-to-video uses the prompt and narration; "
+                "it ignores the keyframe and may depict different content. "
+                "Frames must be 4*k+1.</small>"
+            )
+        return (
+            "<small>Uses the approved keyframe with visible slow zoom and pan."
+            "</small>"
+        )
+
     def render_scene_list() -> None:
         scene_widgets.clear()
         redo_buttons.clear()
+        migrated = False
         with scene_list:
             scene_list.clear_output()
             print(f"{len(scenes)} scenes")
             for scene in scenes:
+                mode = scene.get("video_mode", SCENE_MODE_STILL)
+                if mode not in {
+                    SCENE_MODE_STILL,
+                    SCENE_MODE_IMAGE_TO_VIDEO,
+                    SCENE_MODE_TEXT_TO_VIDEO,
+                }:
+                    mode = SCENE_MODE_STILL
+                if scene.get("video_mode") != mode:
+                    scene["video_mode"] = mode
+                    scene["clip"] = mode != SCENE_MODE_STILL
+                    migrated = True
                 prompt_box = widgets.Textarea(
                     value=scene["prompt"],
                     description="Prompt:",
@@ -289,17 +324,29 @@ def create_panel(config: StudioConfig):
                     ),
                     names="value",
                 )
-                animate = widgets.Checkbox(
-                    value=scene.get("clip", False),
-                    description="Generate animated clip",
-                    indent=False,
+                mode_dropdown = widgets.Dropdown(
+                    options=[
+                        ("Still (zoom/pan)", SCENE_MODE_STILL),
+                        (
+                            "Animate keyframe (image-to-video)",
+                            SCENE_MODE_IMAGE_TO_VIDEO,
+                        ),
+                        (
+                            "Text-to-video (ignores keyframe)",
+                            SCENE_MODE_TEXT_TO_VIDEO,
+                        ),
+                    ],
+                    value=mode,
+                    description="Motion:",
                 )
-                animate.observe(
-                    lambda change, selected_scene=scene: set_clip(
-                        change, selected_scene
+                mode_help = widgets.HTML(value=scene_mode_help(mode))
+                mode_dropdown.observe(
+                    lambda change, selected_scene=scene, help_widget=mode_help: set_video_mode(
+                        change, selected_scene, help_widget
                     ),
                     names="value",
                 )
+                mode_control = widgets.VBox([mode_dropdown, mode_help])
                 preview = widgets.Image(
                     value=b"",
                     format="jpeg",
@@ -320,6 +367,7 @@ def create_panel(config: StudioConfig):
                     "prompt": prompt_box,
                     "preview": preview,
                     "redo": redo,
+                    "mode": mode_dropdown,
                 }
                 redo_buttons.append(redo)
                 try:
@@ -335,8 +383,11 @@ def create_panel(config: StudioConfig):
                     ),
                     prompt_box,
                     widgets.HBox([preview, redo]),
-                    animate,
+                    mode_control,
                 ]))
+        update_video_frame_options()
+        if migrated:
+            save_scenes()
         task_buttons[:] = base_task_buttons + redo_buttons
 
     def save_prompt(change, scene: dict) -> None:
@@ -346,10 +397,27 @@ def create_panel(config: StudioConfig):
         except Exception as exc:
             append_log(f"ERROR: {type(exc).__name__}: {exc}")
 
-    def set_clip(change, scene: dict) -> None:
+    def set_video_mode(change, scene: dict, help_widget) -> None:
         try:
-            scene["clip"] = change["new"]
+            new_mode = change["new"]
+            previous_mode = scene.get("video_mode", SCENE_MODE_STILL)
+            scene["video_mode"] = new_mode
+            scene["clip"] = new_mode != SCENE_MODE_STILL
+            help_widget.value = scene_mode_help(new_mode)
+            if previous_mode != new_mode:
+                clip_path = (
+                    config.project_root
+                    / "clips"
+                    / f"scene-{scene['id']:03d}.mp4"
+                )
+                if clip_path.is_file():
+                    clip_path.unlink()
+                    append_log(
+                        f"Removed stale clip for scene {scene['id']} after "
+                        "changing its video mode."
+                    )
             save_scenes()
+            update_video_frame_options()
         except Exception as exc:
             append_log(f"ERROR: {type(exc).__name__}: {exc}")
 
@@ -387,6 +455,7 @@ def create_panel(config: StudioConfig):
         for scene in scenes:
             scene["prompt"] = build_prompt(scene, config.look)
         if api_key.strip():
+            gemini_status.value = "<small>Checking Gemini and rewriting prompts…</small>"
             prompts = rewrite_prompts_with_gemini(
                 scenes,
                 config.look,
@@ -396,6 +465,14 @@ def create_panel(config: StudioConfig):
             )
             for scene, prompt in zip(scenes, prompts):
                 scene["prompt"] = prompt
+        else:
+            gemini_status.value = (
+                "<small>Gemini not connected; default visual prompts are "
+                "being used.</small>"
+            )
+            append_log(
+                "GEMINI: No API key provided; default scene prompts will be used."
+            )
         clear_scene_outputs(config.project_root)
         save_scenes()
         render_scene_list()
@@ -406,6 +483,9 @@ def create_panel(config: StudioConfig):
         if not scenes:
             raise ValueError("Split the script first.")
         generator = get_image_generator()
+        append_log(
+            "IMAGE MODEL DEBUG: Using the editable per-scene visual prompts."
+        )
         for scene in scenes:
             append_log(f"Generating scene {scene['id']}...")
             generator.generate(scene)
@@ -423,142 +503,184 @@ def create_panel(config: StudioConfig):
 
     def generate_clips_action() -> None:
         save_config()
-        selected_scenes = [scene for scene in scenes if scene.get("clip")]
+        selected_scenes = [
+            scene for scene in scenes
+            if scene.get("video_mode", SCENE_MODE_STILL) != SCENE_MODE_STILL
+        ]
         if not selected_scenes:
             raise ValueError(
-                "Select at least one scene for animation in the Script tab."
+                "Choose an animation mode in at least one scene's Motion "
+                "dropdown in the Script tab."
             )
-        if config.video_model == VIDEO_MODEL_SVD:
-            missing = [
-                scene["id"] for scene in selected_scenes
-                if not (
-                    config.project_root
-                    / "images"
-                    / f"scene-{scene['id']:03d}.png"
-                ).is_file()
-            ]
-            if missing:
-                raise FileNotFoundError(
-                    "Generate keyframes before SVD XT animation; "
-                    "missing scene(s): "
-                    + ", ".join(str(scene_id) for scene_id in missing)
-                )
+        image_to_video_scenes = [
+            scene for scene in selected_scenes
+            if scene.get("video_mode") == SCENE_MODE_IMAGE_TO_VIDEO
+        ]
+        text_to_video_scenes = [
+            scene for scene in selected_scenes
+            if scene.get("video_mode") == SCENE_MODE_TEXT_TO_VIDEO
+        ]
+        missing = [
+            scene["id"] for scene in image_to_video_scenes
+            if not (
+                config.project_root
+                / "images"
+                / f"scene-{scene['id']:03d}.png"
+            ).is_file()
+        ]
+        if missing:
+            raise FileNotFoundError(
+                "Generate keyframes before SVD XT animation; missing scene(s): "
+                + ", ".join(str(scene_id) for scene_id in missing)
+            )
         import torch
 
         if not torch.cuda.is_available():
             raise RuntimeError(
-                f"{config.video_model} video generation requires a CUDA GPU runtime."
+                "Video generation requires a CUDA GPU runtime."
             )
         release_image_generator()
 
-        if config.video_model == VIDEO_MODEL_WAN:
-            generator = get_video_generator()
+        if image_to_video_scenes:
+            worker_count = min(
+                torch.cuda.device_count(),
+                len(image_to_video_scenes),
+            )
+            if worker_count < 1:
+                raise RuntimeError("No CUDA devices are available for SVD XT.")
+            device_ids = list(range(worker_count))
+            assignments = _partition_scenes_by_device(
+                image_to_video_scenes, device_ids
+            )
+            append_log(
+                "MODEL DEBUG: SVD XT keyframe animation across "
+                + ", ".join(f"cuda:{device_id}" for device_id in device_ids)
+                + "."
+            )
+            device_generators = {
+                device_id: get_video_generator(
+                    SCENE_MODE_IMAGE_TO_VIDEO, device_id
+                )
+                for device_id in device_ids
+            }
+
+            def generate_on_device(
+                device_id: int, device_scenes: list[dict]
+            ) -> None:
+                generator = device_generators[device_id]
+                try:
+                    generator.load(log_callback=append_log)
+                    for scene in device_scenes:
+                        keyframe = (
+                            config.project_root
+                            / "images"
+                            / f"scene-{scene['id']:03d}.png"
+                        )
+                        append_log(
+                            f"Generating SVD XT image-to-video clip for scene "
+                            f"{scene['id']} ({config.video_frames} frames) "
+                            f"on cuda:{device_id}; the scene prompt is ignored."
+                        )
+                        clip = generator.generate(
+                            scene, keyframe, log_callback=append_log
+                        )
+                        append_log(f"Saved animated clip: {clip}")
+                finally:
+                    generator.unload()
+
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                futures = [
+                    executor.submit(
+                        generate_on_device, device_id, device_scenes
+                    )
+                    for device_id, device_scenes in assignments.items()
+                ]
+                for future in as_completed(futures):
+                    future.result()
+
+        if text_to_video_scenes:
+            generator = get_video_generator(SCENE_MODE_TEXT_TO_VIDEO)
             try:
                 generator.load(log_callback=append_log)
-                for scene in selected_scenes:
+                for scene in text_to_video_scenes:
                     append_log(
-                        f"Generating Wan2.1 T2V clip for scene {scene['id']} "
-                        f"({config.video_frames} frames)..."
+                        f"Generating Wan2.1 text-to-video clip for scene "
+                        f"{scene['id']} ({config.video_frames} frames); "
+                        "the keyframe is ignored."
                     )
-                    clip = generator.generate(
-                        scene, log_callback=append_log
-                    )
+                    clip = generator.generate(scene, log_callback=append_log)
                     append_log(f"Saved animated clip: {clip}")
             finally:
                 generator.unload()
-            status.value = "<b>Animated clips ready</b>"
-            return
-
-        worker_count = min(
-            torch.cuda.device_count(),
-            len(selected_scenes),
-        )
-        if worker_count < 1:
-            raise RuntimeError("No CUDA devices are available for SVD XT.")
-        device_ids = list(range(worker_count))
-        assignments = _partition_scenes_by_device(selected_scenes, device_ids)
-        append_log(
-            "MODEL DEBUG: Generating clips across "
-            + ", ".join(f"cuda:{device_id}" for device_id in device_ids)
-            + "."
-        )
-        device_generators = {
-            device_id: get_video_generator(device_id)
-            for device_id in device_ids
-        }
-
-        def generate_on_device(device_id: int, device_scenes: list[dict]) -> None:
-            generator = device_generators[device_id]
-            try:
-                generator.load(log_callback=append_log)
-                for scene in device_scenes:
-                    keyframe = (
-                        config.project_root
-                        / "images"
-                        / f"scene-{scene['id']:03d}.png"
-                    )
-                    append_log(
-                        f"Generating SVD XT clip for scene {scene['id']} "
-                        f"({config.video_frames} frames) on cuda:{device_id}..."
-                    )
-                    clip = generator.generate(
-                        scene, keyframe, log_callback=append_log
-                    )
-                    append_log(f"Saved animated clip: {clip}")
-            finally:
-                generator.unload()
-
-        with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            futures = [
-                executor.submit(generate_on_device, device_id, device_scenes)
-                for device_id, device_scenes in assignments.items()
-            ]
-            for future in as_completed(futures):
-                future.result()
         status.value = "<b>Animated clips ready</b>"
 
     def render_action() -> None:
-        save_config()
-        voice = config.project_root / "voice.wav"
-        if not voice.is_file():
-            raise FileNotFoundError(
-                f"Upload a voice recording to the project as voice.wav: {voice}"
-            )
-        from .assembly import (
-            normalize_voice,
-            render_slideshow,
-            whisper_subtitles,
-        )
-
-        manifest_scenes, images = load_scene_images(config.project_root)
-        scene_ids = [scene["id"] for scene in manifest_scenes]
-        scene_texts = [scene["text"] for scene in manifest_scenes]
-        clips = {
-            int(path.stem.split("-")[-1]): path
-            for path in (config.project_root / "clips").glob("scene-*.mp4")
-            if int(path.stem.split("-")[-1]) in scene_ids
-        }
-        captions = config.project_root / "captions.srt"
-        normalized_voice = normalize_voice(voice)
-        release_generators()
+        render_started = time.perf_counter()
         try:
-            whisper_subtitles(normalized_voice, captions)
-        finally:
+            save_config()
+            voice = config.project_root / "voice.wav"
+            if not voice.is_file():
+                raise FileNotFoundError(
+                    f"Upload a voice recording to the project as voice.wav: "
+                    f"{voice}"
+                )
+            from .assembly import (
+                normalize_voice,
+                render_slideshow,
+                whisper_subtitles,
+            )
+
+            manifest_scenes, images = load_scene_images(config.project_root)
+            scene_ids = [scene["id"] for scene in manifest_scenes]
+            scene_texts = [scene["text"] for scene in manifest_scenes]
+            scene_modes = [
+                scene.get("video_mode", SCENE_MODE_STILL)
+                for scene in manifest_scenes
+            ]
+            clips = {
+                scene_id: (
+                    config.project_root
+                    / "clips"
+                    / f"scene-{scene_id:03d}.mp4"
+                )
+                for scene_id, mode in zip(scene_ids, scene_modes)
+                if mode != SCENE_MODE_STILL
+            }
+            captions = config.project_root / "captions.srt"
+            normalized_voice = normalize_voice(voice)
             release_generators()
-        output = config.project_root / "final.mp4"
-        render_slideshow(
-            images,
-            normalized_voice,
-            output,
-            config,
-            subtitle_path=captions,
-            title=project.value,
-            video_paths=clips,
-            scene_texts=scene_texts,
-            scene_ids=scene_ids,
-        )
-        append_log(f"Rendered {output}")
-        status.value = "<b>Video ready</b>"
+            try:
+                transcript_segments = whisper_subtitles(
+                    normalized_voice,
+                    captions,
+                    script_texts=scene_texts,
+                    log_callback=append_log,
+                )
+            finally:
+                release_generators()
+            output = config.project_root / "final.mp4"
+            render_slideshow(
+                images,
+                normalized_voice,
+                output,
+                config,
+                subtitle_path=captions,
+                title=video_title.value.strip(),
+                video_paths=clips,
+                scene_texts=scene_texts,
+                scene_ids=scene_ids,
+                scene_modes=scene_modes,
+                transcript_segments=transcript_segments,
+                target_lufs=target_lufs.value,
+                log_callback=append_log,
+            )
+            append_log(f"Rendered {output}")
+            status.value = "<b>Video ready</b>"
+        finally:
+            append_log(
+                f"RENDER SUMMARY: total workflow render time "
+                f"{time.perf_counter() - render_started:.1f}s."
+            )
 
     def backup_action() -> None:
         save_config()
@@ -613,9 +735,8 @@ def create_panel(config: StudioConfig):
         widgets.HTML("<h3>Project settings</h3>"),
         widgets.HBox([project, look]),
         widgets.HBox([aspect, model]),
-        widgets.HBox([video_model]),
-        video_model_help,
         gemini_key,
+        gemini_status,
         widgets.HBox([backup_button, restore_button]),
         restore_upload,
     ])
@@ -629,6 +750,8 @@ def create_panel(config: StudioConfig):
         widgets.HTML("<h3>Voice and final render</h3>"),
         voice_upload,
         voice_status,
+        video_title,
+        target_lufs,
         widgets.HBox([video_frames, video_steps]),
         widgets.HBox([image_button, clip_button, render_button]),
     ])

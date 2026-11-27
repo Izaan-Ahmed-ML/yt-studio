@@ -20,14 +20,18 @@ from studio.assembly import (
     clear_scene_outputs,
     format_timestamp,
     load_scene_images,
+    measure_motion_percentage,
+    probe_duration,
     render_slideshow,
+    scene_cut_times,
     split_caption_segments,
     whisper_subtitles,
 )
 from studio.config import (
     GEMINI_MODEL,
+    SCENE_MODE_IMAGE_TO_VIDEO,
+    SCENE_MODE_STILL,
     StudioConfig,
-    VIDEO_MODEL_WAN,
     backup_project,
     configure_model_cache,
     restore_project,
@@ -36,6 +40,7 @@ from studio.imagegen import ImageGenerator, create_thumbnail, release_gpu_memory
 from studio.panel import _partition_scenes_by_device, _run_task
 from studio.scriptgen import (
     build_prompt,
+    make_scene,
     rewrite_prompts_with_gemini,
     split_scenes,
 )
@@ -116,6 +121,126 @@ def test_caption_splitting_and_srt():
         )
 
 
+def test_script_captions_use_whisper_timing_and_fallback():
+    words = [
+        ("Hello", 0.0, 0.3),
+        ("world.", 0.35, 0.65),
+        ("Here", 0.8, 1.0),
+        ("is", 1.02, 1.14),
+        ("the", 1.2, 1.35),
+        ("transcript", 1.4, 1.8),
+        ("caption.", 1.9, 2.2),
+    ]
+    segment = {
+        "start": 0.0,
+        "end": 2.2,
+        "text": "Hello world. Here is the transcript caption.",
+        "words": [
+            {"word": word, "start": start, "end": end}
+            for word, start, end in words
+        ],
+    }
+
+    def generate(script_texts, output, log_messages):
+        fake_model = SimpleNamespace(
+            transcribe=lambda *_args, **_kwargs: {"segments": [segment]}
+        )
+        fake_whisper = SimpleNamespace(
+            load_model=lambda *_args, **_kwargs: fake_model
+        )
+        with patch("studio.assembly.configure_model_cache", return_value=output.parent):
+            with patch.dict(sys.modules, {"whisper": fake_whisper}):
+                whisper_subtitles(
+                    output.with_suffix(".wav"),
+                    output,
+                    script_texts=script_texts,
+                    log_callback=log_messages.append,
+                )
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        aligned_srt = root / "aligned.srt"
+        aligned_logs = []
+        generate(
+            ["Hello world. Here is the full script caption."],
+            aligned_srt,
+            aligned_logs,
+        )
+        aligned_text = aligned_srt.read_text(encoding="utf-8")
+        aligned_lines = [
+            block.splitlines()[2]
+            for block in aligned_text.strip().split("\n\n")
+        ]
+        assert " ".join(aligned_lines) == (
+            "Hello world. Here is the full script caption."
+        )
+        assert "transcript" not in aligned_text
+        assert any("aligned script wording" in message for message in aligned_logs)
+        assert all(
+            len(block.splitlines()[2].split()) <= 7
+            for block in aligned_text.strip().split("\n\n")
+        )
+
+        fallback_srt = root / "fallback.srt"
+        fallback_logs = []
+        generate(
+            ["Unrelated words have no matching transcript."],
+            fallback_srt,
+            fallback_logs,
+        )
+        assert "Hello world. Here is the transcript caption." in (
+            fallback_srt.read_text(encoding="utf-8")
+        )
+        assert any(
+            "alignment failed" in message for message in fallback_logs
+        )
+
+
+def test_whisper_scene_cut_matching_and_fallback():
+    words = [
+        ("A", 0.0, 0.2),
+        ("bright", 0.25, 0.5),
+        ("lighthouse", 0.55, 1.0),
+        ("guides", 1.05, 1.35),
+        ("ships.", 1.4, 1.8),
+        ("At", 2.5, 2.7),
+        ("sunrise", 2.75, 3.1),
+        ("the", 3.15, 3.3),
+        ("storm", 3.35, 3.7),
+        ("clears.", 3.75, 4.0),
+    ]
+    transcript = [{
+        "start": 0.0,
+        "end": 5.0,
+        "text": " ".join(word for word, _, _ in words),
+        "words": [
+            {"word": word, "start": start, "end": end}
+            for word, start, end in words
+        ],
+    }]
+    logs = []
+    cuts = scene_cut_times(
+        ["A lighthouse guides ships.", "At dawn the storm clears."],
+        5.0,
+        transcript,
+        logs.append,
+    )
+    assert cuts == [0.0, 2.5, 5.0]
+    assert any("word-count proportional" in message for message in logs)
+    assert any("Whisper fuzzy matches" in message for message in logs)
+    assert any("selected: Whisper" in message for message in logs)
+
+    fallback_logs = []
+    fallback_cuts = scene_cut_times(
+        ["First scene has words.", "No transcript match here."],
+        8.0,
+        transcript,
+        fallback_logs.append,
+    )
+    assert fallback_cuts == [0.0, 4.0, 8.0]
+    assert any("using word-count proportional timing" in message for message in fallback_logs)
+
+
 def test_manifest_image_order_and_stale_cleanup():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -159,7 +284,17 @@ def test_render_timing_title_and_scene_ids():
         config.width, config.height = 64, 64
         command = []
         with patch("studio.assembly.probe_duration", return_value=12):
-            with patch("studio.assembly._run", side_effect=lambda value: command.extend(value)):
+            loudnorm_result = subprocess.CompletedProcess(
+                [], 0, stdout="", stderr=(
+                    '{"input_i":"-20.0","output_i":"-14.0",'
+                    '"input_tp":"-1.0","target_offset":"0.0"}'
+                )
+            )
+            render_logs = []
+            with patch(
+                "studio.assembly._run",
+                side_effect=lambda value: (command.extend(value), loudnorm_result)[1],
+            ):
                 render_slideshow(
                     image_paths,
                     voice,
@@ -169,12 +304,94 @@ def test_render_timing_title_and_scene_ids():
                     scene_texts=["one", "one two three"],
                     scene_ids=[8, 3],
                     video_paths={3: root / "not-present.mp4"},
+                    log_callback=render_logs.append,
                 )
-        assert "3.000000" in command
+        assert "3.300000" in command
         assert "9.000000" in command
         filter_complex = command[command.index("-filter_complex") + 1]
         assert "enable='lt(t,4)'" in filter_complex
+        assert "alpha='if(lt(t,0.3)" in filter_complex
+        assert "xfade=transition=fade:duration=0.300" in filter_complex
+        assert "loudnorm=I=-14.0:TP=-1.5:LRA=11:print_format=json" in filter_complex
+        assert "zoompan=z='min(1+0.12*on/" in filter_complex
         assert "scene_text" not in filter_complex
+        assert any("input -20.0 LUFS" in message for message in render_logs)
+
+
+def test_clip_tail_and_motion_probe():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        image = root / "keyframe.png"
+        clip = root / "short.mp4"
+        voice = root / "voice-normalized.wav"
+        music = root / "music.wav"
+        sfx = root / "effect.wav"
+        image.write_bytes(b"image")
+        clip.write_bytes(b"clip")
+        voice.write_bytes(b"voice")
+        music.write_bytes(b"music")
+        sfx.write_bytes(b"effect")
+        command = []
+        logs = []
+        with patch("studio.assembly.probe_duration", return_value=4.0):
+            with patch("studio.assembly._probe_video", return_value={
+                "frames": 12,
+                "fps": 12.0,
+                "duration": 1.0,
+            }):
+                with patch(
+                    "studio.assembly.measure_motion_percentage",
+                    return_value=75.0,
+                ):
+                    with patch(
+                        "studio.assembly._run",
+                        side_effect=lambda value: command.extend(value),
+                    ):
+                        render_slideshow(
+                            [image],
+                            voice,
+                            root / "out.mp4",
+                            StudioConfig(width=64, height=64),
+                            video_paths={1: clip},
+                            scene_modes=[SCENE_MODE_IMAGE_TO_VIDEO],
+                            scene_texts=["A moving scene."],
+                            music_paths=[music],
+                            sfx_paths=[sfx],
+                            log_callback=logs.append,
+                        )
+        filter_complex = command[command.index("-filter_complex") + 1]
+        assert "tpad=stop_mode=clone" in filter_complex
+        assert "trim=duration=4.000000" in filter_complex
+        assert "zoompan=" in filter_complex
+        assert "drawtext=" not in filter_complex
+        assert "loop=" not in filter_complex
+        assert "concat=" not in filter_complex
+        assert "amix=inputs=3:duration=first" in filter_complex
+        assert "loudnorm=I=-14.0" in filter_complex
+        assert any(
+            "12 frames @ 12.00 fps, 1.00s" in message for message in logs
+        )
+        assert any(
+            "rendered frames changed=75.0%" in message for message in logs
+        )
+        assert any(
+            "assembly and diagnostics took" in message for message in logs
+        )
+
+    frame_hashes = (
+        "# framemd5\n"
+        "0, 0, 0, 0, 4, same\n"
+        "0, 1, 1, 1, 4, same\n"
+        "0, 2, 2, 2, 4, changed\n"
+        "0, 3, 3, 3, 4, moved\n"
+    )
+    with patch(
+        "studio.assembly.subprocess.run",
+        return_value=SimpleNamespace(
+            returncode=0, stdout=frame_hashes, stderr=""
+        ),
+    ):
+        assert measure_motion_percentage(Path("clip.mp4")) == 2 * 100 / 3
 
 
 def test_gemini_prompt_rewrite_and_safe_fallback():
@@ -206,6 +423,7 @@ def test_gemini_prompt_rewrite_and_safe_fallback():
         return FakeResponse(body)
 
     observed = []
+    success_logs = []
 
     def fake_urlopen(request, timeout):
         observed.append(request)
@@ -221,6 +439,7 @@ def test_gemini_prompt_rewrite_and_safe_fallback():
                 scenes,
                 "cinematic style",
                 "secret-key",
+                log_callback=success_logs.append,
                 script="Full original narration appears here.",
             )
     assert GEMINI_MODEL == "gemini-3.5-flash-lite"
@@ -241,6 +460,8 @@ def test_gemini_prompt_rewrite_and_safe_fallback():
     assert request_body["generationConfig"]["responseMimeType"] == (
         "application/json"
     )
+    assert any("GEMINI: Connected" in message for message in success_logs)
+    assert all("secret-key" not in message for message in success_logs)
 
     with patch.dict(os.environ, {}, clear=True):
         with patch("studio.scriptgen.urlopen", side_effect=fake_urlopen):
@@ -593,7 +814,7 @@ def test_svd_pipeline_chunking_is_optional():
 
 
 def test_wan_video_generator():
-    assert StudioConfig().video_model == VIDEO_MODEL_WAN
+    assert make_scene(1, "A new scene.")["video_mode"] == SCENE_MODE_STILL
     WanVideoGenerator.validate_frame_count(25)
     try:
         WanVideoGenerator.validate_frame_count(14)
@@ -817,8 +1038,10 @@ def test_slideshow_render():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         image = root / "scene-001.png"
+        image_two = root / "scene-002.png"
         clip = root / "scene-001.mp4"
         voice = root / "voice.wav"
+        long_voice = root / "long-voice.wav"
         output = root / "final.mp4"
         subprocess.run([
             "ffmpeg", "-y", "-f", "lavfi",
@@ -829,6 +1052,16 @@ def test_slideshow_render():
             "ffmpeg", "-y", "-f", "lavfi",
             "-i", "sine=frequency=440:duration=3",
             "-c:a", "pcm_s16le", str(voice),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", "sine=frequency=440:duration=5",
+            "-c:a", "pcm_s16le", str(long_voice),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", "color=c=red:s=320x180:d=1",
+            "-frames:v", "1", str(image_two),
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run([
             "ffmpeg", "-y", "-f", "lavfi",
@@ -848,6 +1081,19 @@ def test_slideshow_render():
             scene_texts=["A short scene."],
         )
         assert output.exists() and output.stat().st_size > 0
+        render_slideshow(
+            [image, image_two],
+            long_voice,
+            output,
+            config,
+            title="A separate title",
+            video_paths={1: clip},
+            scene_modes=[SCENE_MODE_IMAGE_TO_VIDEO, SCENE_MODE_STILL],
+            scene_texts=["A blue test scene.", "A red final scene."],
+            scene_ids=[1, 2],
+        )
+        assert output.exists() and output.stat().st_size > 0
+        assert probe_duration(output) >= 4.9
 
 
 if __name__ == "__main__":
@@ -855,8 +1101,11 @@ if __name__ == "__main__":
     test_timestamp()
     test_scene_duration_allocation()
     test_caption_splitting_and_srt()
+    test_script_captions_use_whisper_timing_and_fallback()
+    test_whisper_scene_cut_matching_and_fallback()
     test_manifest_image_order_and_stale_cleanup()
     test_render_timing_title_and_scene_ids()
+    test_clip_tail_and_motion_probe()
     test_gemini_prompt_rewrite_and_safe_fallback()
     test_image_settings_and_thumbnail()
     test_gpu_release_and_task_buttons()

@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any, Callable, Sequence
 
 from .config import configure_model_cache
@@ -174,6 +175,7 @@ class VideoGenerator:
 
         frame_count = min(int(self.config.video_frames), self.max_frames)
         device = self.device_id
+        generation_started = time.perf_counter()
         torch.cuda.reset_peak_memory_stats(device)
         self.log_callback(
             f"GPU DEBUG: Generating {frame_count} SVD XT frames on cuda:{device}."
@@ -200,6 +202,16 @@ class VideoGenerator:
             output,
             self.config.video_fps,
             output_fps=self.config.fps,
+        )
+        output_frame_count = math.ceil(
+            frame_count * self.config.fps / self.config.video_fps
+        )
+        self.log_callback(
+            f"CLIP SUMMARY scene {scene['id']}: SVD XT generated {frame_count} "
+            f"frames at {self.config.video_fps} fps; encoded approximately "
+            f"{output_frame_count} frames at {self.config.fps} fps "
+            f"({output_frame_count / self.config.fps:.2f}s) in "
+            f"{time.perf_counter() - generation_started:.1f}s."
         )
         self.log_callback(f"Saved SVD XT clip: {output}")
         return output
@@ -355,6 +367,7 @@ class WanVideoGenerator:
         ).resolve()
         output.parent.mkdir(parents=True, exist_ok=True)
 
+        generation_started = time.perf_counter()
         for device_id in range(self.device_count):
             torch.cuda.reset_peak_memory_stats(device_id)
         self.log_callback(
@@ -398,6 +411,17 @@ class WanVideoGenerator:
                     f"GPU DEBUG: cuda:{device_id} peak allocated VRAM: "
                     f"{torch.cuda.max_memory_allocated(device_id) / 1024**3:.1f} GiB."
                 )
+            output_frame_count = math.ceil(
+                frame_count * self.config.fps / self.source_fps
+            )
+            self.log_callback(
+                f"CLIP SUMMARY scene {scene['id']}: Wan2.1 generated "
+                f"{frame_count} frames at {self.source_fps} fps; encoded "
+                f"approximately {output_frame_count} frames at "
+                f"{self.config.fps} fps "
+                f"({output_frame_count / self.config.fps:.2f}s) in "
+                f"{time.perf_counter() - generation_started:.1f}s."
+            )
             result = None
             frames = None
             self._clear_cuda_memory()

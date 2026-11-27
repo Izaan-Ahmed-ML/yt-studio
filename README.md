@@ -7,8 +7,8 @@ YT Studio is a cloud-first notebook application for creating narrated, AI-assist
 1. Paste a script and optional voice recording.
 2. Split the script into scenes.
 3. Generate SSD-1B keyframes on the cloud GPU (Z-Image and SDXL remain selectable).
-4. Optionally generate Wan2.1 text-to-video or SVD XT image-to-video clips for selected scenes.
-5. Transcribe voice with Whisper and render the final MP4 with FFmpeg.
+4. Optionally choose a motion mode per scene: still with slow zoom/pan (default), SVD XT keyframe animation, or Wan2.1 text-to-video.
+5. Align script-word captions and scene cuts to Whisper timing, then render with crossfades and loudness normalization.
 6. Download the result and upload it to YouTube yourself.
 
 ## Repository layout
@@ -33,13 +33,15 @@ tests/
 2. Create a Kaggle notebook and upload `notebooks/studio.ipynb`.
 3. Enable GPU, Internet, and a modest storage allowance.
 4. Run the setup cell. It clones or pulls the repository and starts the panel.
-5. Enter a project name and channel look, optionally add a Gemini API key to rewrite scene prompts, split the script, edit prompts or redo individual keyframes, select a video model and scenes to animate, add voice, and render. Gemini uses the configured default model; set `STUDIO_GEMINI_MODEL` to override it.
+5. Enter a project name and channel look, optionally add a Gemini API key to rewrite scene prompts, split the script, edit prompts or redo individual keyframes, choose a motion mode per scene, add voice, and render. The panel confirms when Gemini has connected and rewritten prompts; set `STUDIO_GEMINI_MODEL` to override the default model.
 
-Wan2.1 T2V 1.3B is the default Diffusers video model. It generates clips from each scene's visual prompt and narration text, uses FP16, and balances pipeline components across available CUDA GPUs. It is text-to-video and does not condition on the keyframe. Start with 25 frames; Wan frame counts must be in `4*k+1` format.
+Still (zoom/pan) is the default scene mode. Wan2.1 T2V 1.3B generates clips from each scene's visual prompt and narration text, uses FP16, and balances pipeline components across available CUDA GPUs. It is text-to-video and ignores the keyframe, so its content can differ from the approved image. Wan frame counts must be in `4*k+1` format.
 
-SVD XT remains selectable for image-to-video generation from each scene keyframe. It runs one pipeline per CUDA GPU with CPU offload; two T4s improve multi-scene throughput but their VRAM is not combined. Begin with 14 or 25 frames. SVD XT does not use the scene text prompt during video generation.
+SVD XT animates the selected scene's keyframe and does not use its text prompt during video generation. It runs one pipeline per CUDA GPU with CPU offload; two T4s improve multi-scene throughput but their VRAM is not combined. Begin with 14 or 25 frames. The Log box reports measured generation seconds and peak allocated VRAM per GPU for each clip; these are runtime measurements, not fixed T4 guarantees.
 
-Both backends encode clips with FFmpeg and motion-interpolate to the project's 24 fps output. The Log box prints model-cache free space and peak allocated VRAM. Diffusers downloads only the required model components to the writable Hugging Face cache.
+Both backends encode clips with FFmpeg and motion-interpolate to the project's 24 fps output. During assembly, each clip is played once; any remaining scene time continues with a slow zoom on its last frame. Scenes crossfade over 0.3 seconds, and all stills receive slow zoom/pan motion. Captions keep the script wording when Whisper alignment succeeds and fall back to Whisper wording with a warning otherwise. Scene cuts use fuzzy transcript matching when possible and log both matched and word-count timing. The optional title defaults to empty, and final audio is loudness-normalized to the configurable target (default -14 LUFS). The Log box reports per-scene source clip frames/FPS/duration, source and rendered frame-change percentages, loudness measurements, and total render time.
+
+SVD XT is licensed under the Stability AI Community License. Section III says: “If You are using or distributing the Stability AI Materials for a Commercial Purpose, You must register with Stability AI”. It also says licenses terminate if you or affiliates exceed USD $1,000,000 annual revenue, after which an enterprise license must be requested. Monetized use may qualify as a Commercial Purpose; review the [full license](https://huggingface.co/stabilityai/stable-video-diffusion-img2vid-xt/blob/main/LICENSE.md) and its definitions before use.
 
 If an earlier Wan2.2 attempt left a partial checkpoint at `/kaggle/working/.cache/wan22-ti2v-5b`, remove only that folder if you need the space. Do not delete the whole Hugging Face cache if you want to keep other downloaded models.
 

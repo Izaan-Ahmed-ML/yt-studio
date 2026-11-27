@@ -11,8 +11,9 @@ import zipfile
 
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
-VIDEO_MODEL_SVD = "svd-xt"
-VIDEO_MODEL_WAN = "wan2.1-t2v-1.3b"
+SCENE_MODE_STILL = "still"
+SCENE_MODE_IMAGE_TO_VIDEO = "image_to_video"
+SCENE_MODE_TEXT_TO_VIDEO = "text_to_video"
 
 
 @dataclass
@@ -21,7 +22,7 @@ class StudioConfig:
     look: str = "cinematic documentary"
     aspect: str = "16:9"
     image_model: str = "ssd-1b"
-    video_model: str = VIDEO_MODEL_WAN
+    video_title: str = ""
     width: int = 1280
     height: int = 720
     fps: int = 24
@@ -31,6 +32,7 @@ class StudioConfig:
     video_frames: int = 25
     video_steps: int = 20
     video_fps: int = 7
+    target_lufs: float = -14.0
 
     @property
     def project_root(self) -> Path:
