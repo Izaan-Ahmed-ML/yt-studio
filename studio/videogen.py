@@ -664,6 +664,7 @@ class Wan22VideoGenerator:
             str(self.config.fps),
         ]
         env = os.environ.copy()
+        env.setdefault("OMP_NUM_THREADS", "1")
         project_path = str(Path(__file__).resolve().parents[1])
         existing_pythonpath = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = os.pathsep.join(

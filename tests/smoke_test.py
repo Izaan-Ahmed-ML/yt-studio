@@ -743,10 +743,12 @@ def test_model_cache_path():
             {"STUDIO_HF_HOME": str(expected)},
             clear=True,
         ):
+            os.environ["TRANSFORMERS_CACHE"] = str(expected / "legacy")
             cache_root = configure_model_cache()
             assert cache_root == expected
             assert (expected / "hub").is_dir()
             assert os.environ["HF_HUB_DISABLE_XET"] == "1"
+            assert "TRANSFORMERS_CACHE" not in os.environ
         project_root = Path(directory) / "drive-projects"
         with patch.dict(
             os.environ,
@@ -1072,6 +1074,7 @@ def test_wan22_keyframe_generator():
                 request_path = Path(command[command.index("--request") + 1])
                 request = json.loads(request_path.read_text(encoding="utf-8"))
                 calls["command"] = command
+                calls["env"] = kwargs["env"]
                 calls["request"] = request
                 for scene in request["scenes"]:
                     output = Path(scene["output"])
@@ -1105,6 +1108,7 @@ def test_wan22_keyframe_generator():
     assert calls["request"]["frame_count"] == 25
     assert calls["request"]["steps"] == config.video_steps
     assert "--nproc_per_node=2" in calls["command"]
+    assert calls["env"]["OMP_NUM_THREADS"] == "1"
     assert any("Wan2.2 worker completed" in message for message in messages)
     assert SCENE_MODE_WAN_IMAGE_TO_VIDEO == "wan_image_to_video"
 

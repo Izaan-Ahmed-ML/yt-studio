@@ -33,21 +33,137 @@ def _install_t4_runtime(runtime_root: Path):
     from wan.configs import WAN_CONFIGS
     from wan.distributed import fsdp
     from wan.modules.model import WanModel
+    from wan.modules import t5 as wan_t5
 
+    rank = int(os.environ.get("RANK", "0"))
     original_from_pretrained = WanModel.from_pretrained.__func__
 
     def load_model_fp16(model_class, pretrained_model_name_or_path, *args, **kwargs):
         kwargs.setdefault("torch_dtype", torch.float16)
         kwargs.setdefault("low_cpu_mem_usage", True)
+        if rank != 0:
+            model_config = model_class.load_config(
+                pretrained_model_name_or_path
+            )
+            default_dtype = torch.get_default_dtype()
+            try:
+                torch.set_default_dtype(torch.float16)
+                with torch.device("meta"):
+                    return model_class.from_config(model_config)
+            finally:
+                torch.set_default_dtype(default_dtype)
         return original_from_pretrained(
             model_class, pretrained_model_name_or_path, *args, **kwargs
         )
 
     WanModel.from_pretrained = classmethod(load_model_fp16)
-    ti2v.shard_model = functools.partial(
-        fsdp.shard_model,
+
+    def initialize_meta_module(module):
+        tensors = list(module.parameters(recurse=False))
+        tensors.extend(module.buffers(recurse=False))
+        if any(tensor.is_meta for tensor in tensors):
+            module.to_empty(
+                device=torch.device("cuda", torch.cuda.current_device()),
+                recurse=False,
+            )
+
+    def shard_model_fp16(
+        model,
+        device_id,
         param_dtype=torch.float16,
-    )
+        reduce_dtype=torch.float32,
+        buffer_dtype=torch.float32,
+        process_group=None,
+        sharding_strategy=fsdp.ShardingStrategy.FULL_SHARD,
+        sync_module_states=True,
+        use_lora=False,
+        param_init_fn=None,
+    ):
+        return fsdp.FSDP(
+            module=model,
+            process_group=process_group,
+            sharding_strategy=sharding_strategy,
+            auto_wrap_policy=functools.partial(
+                fsdp.lambda_auto_wrap_policy,
+                lambda_fn=lambda module: module in model.blocks,
+            ),
+            mixed_precision=fsdp.MixedPrecision(
+                param_dtype=param_dtype,
+                reduce_dtype=reduce_dtype,
+                buffer_dtype=buffer_dtype,
+            ),
+            device_id=device_id,
+            sync_module_states=sync_module_states,
+            use_orig_params=use_lora,
+            param_init_fn=param_init_fn or initialize_meta_module,
+        )
+
+    ti2v.shard_model = shard_model_fp16
+
+    def init_t5_fp16(
+        encoder_model,
+        text_len,
+        dtype=torch.float16,
+        device=torch.device("cpu"),
+        checkpoint_path=None,
+        tokenizer_path=None,
+        shard_fn=None,
+    ):
+        if shard_fn is None:
+            raise RuntimeError(
+                "Wan2.2 T5 must be initialized with dual-GPU FSDP."
+            )
+        encoder_model.text_len = text_len
+        encoder_model.dtype = dtype
+        encoder_model.device = device
+        encoder_model.checkpoint_path = checkpoint_path
+        encoder_model.tokenizer_path = tokenizer_path
+        model = wan_t5.umt5_xxl(
+            encoder_only=True,
+            return_tokenizer=False,
+            dtype=dtype,
+            device="meta",
+        ).eval().requires_grad_(False)
+        if rank == 0:
+            print(
+                "WAN22 rank 0: memory-mapped T5 checkpoint load begins.",
+                flush=True,
+            )
+            state_dict = torch.load(
+                checkpoint_path,
+                map_location="cpu",
+                mmap=True,
+                weights_only=True,
+            )
+            for name, value in state_dict.items():
+                if torch.is_floating_point(value) and value.dtype != dtype:
+                    state_dict[name] = value.to(dtype=dtype)
+            model.load_state_dict(state_dict, assign=True)
+            del state_dict
+            gc.collect()
+            print(
+                "WAN22 rank 0: T5 weights loaded as FP16; distributing "
+                "shards.",
+                flush=True,
+            )
+        else:
+            print(
+                "WAN22 rank 1: T5 initialized on meta; waiting for FP16 "
+                "FSDP weights.",
+                flush=True,
+            )
+        encoder_model.model = shard_fn(
+            model,
+            sync_module_states=True,
+            param_init_fn=initialize_meta_module,
+        )
+        encoder_model.tokenizer = wan_t5.HuggingfaceTokenizer(
+            name=tokenizer_path,
+            seq_len=text_len,
+            clean="whitespace",
+        )
+
+    ti2v.T5EncoderModel.__init__ = init_t5_fp16
 
     original_vae = ti2v.Wan2_2_VAE
 
@@ -58,26 +174,6 @@ def _install_t4_runtime(runtime_root: Path):
         return vae
 
     ti2v.Wan2_2_VAE = load_vae_fp16
-
-    original_torch_load = torch.load
-
-    def load_t5_checkpoint_mmap(file, *args, **kwargs):
-        if Path(str(file)).name == "models_t5_umt5-xxl-enc-bf16.pth":
-            kwargs.setdefault("mmap", True)
-            kwargs.setdefault("weights_only", True)
-            try:
-                return original_torch_load(file, *args, **kwargs)
-            except (RuntimeError, ValueError) as exc:
-                print(
-                    "NOTE: T5 checkpoint mmap is unavailable; loading "
-                    f"normally. Original error: {exc}",
-                    flush=True,
-                )
-                kwargs.pop("mmap", None)
-                kwargs.pop("weights_only", None)
-        return original_torch_load(file, *args, **kwargs)
-
-    torch.load = load_t5_checkpoint_mmap
 
     class T4WanTI2V(ti2v.WanTI2V):
         pass

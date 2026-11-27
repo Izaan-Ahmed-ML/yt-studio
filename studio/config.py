@@ -123,7 +123,7 @@ def configure_model_cache(
     os.environ["HF_HOME"] = str(cache_root)
     os.environ["HF_HUB_CACHE"] = str(hub_cache)
     os.environ["HUGGINGFACE_HUB_CACHE"] = str(hub_cache)
-    os.environ["TRANSFORMERS_CACHE"] = str(hub_cache)
+    os.environ.pop("TRANSFORMERS_CACHE", None)
     if cache_warning:
         if log_callback is not None:
             log_callback(f"WARNING: {cache_warning}")
