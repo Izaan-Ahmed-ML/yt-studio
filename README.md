@@ -34,7 +34,7 @@ tests/
 2. Create a Kaggle notebook and upload `notebooks/studio.ipynb`.
 3. Enable GPU, Internet, and a modest storage allowance.
 4. Run the setup cell. It clones or pulls the repository and starts the panel.
-5. Enter a project name and channel look, optionally add a Gemini API key to rewrite scene prompts, split the script, edit prompts or redo individual keyframes, choose a motion mode per scene, add voice, and render. The panel confirms when Gemini has connected and rewritten prompts; set `STUDIO_GEMINI_MODEL` to override the default model.
+5. Enter a project name and channel look, provide the required Gemini API key, and split the script. Scene creation and all generation/render actions remain blocked until Gemini successfully returns one prompt per scene. After connection, edit prompts or redo individual keyframes, choose a motion mode per scene, add voice, and render. The key stays in memory only; set `STUDIO_GEMINI_MODEL` to override the default model.
 
 Still (zoom/pan) is the default scene mode. Wan2.1 T2V 1.3B generates clips from each scene's visual prompt and narration text, uses FP16, and balances pipeline components across available CUDA GPUs. It is text-to-video and ignores the keyframe, so its content can differ from the approved image. Wan frame counts must be in `4*k+1` format.
 

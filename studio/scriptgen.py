@@ -10,6 +10,10 @@ from typing import Callable
 from .config import GEMINI_MODEL, SCENE_MODE_STILL
 
 
+class _GeminiRequiredError(RuntimeError):
+    pass
+
+
 def split_scenes(
     script: str,
     max_chars: int = 240,
@@ -97,15 +101,24 @@ def rewrite_prompts_with_gemini(
     api_key: str,
     log_callback: Callable[[str], None] | None = None,
     script: str | None = None,
+    required: bool = True,
 ) -> list[str]:
     fallback = [build_prompt(scene, look) for scene in scenes]
     key = api_key.strip()
-    if not key:
-        return fallback
 
     def log(message: str) -> None:
         if log_callback is not None:
-            log_callback(message.replace(key, "[REDACTED]"))
+            safe_message = (
+                message.replace(key, "[REDACTED]") if key else message
+            )
+            log_callback(safe_message)
+
+    if not key:
+        message = "GEMINI: API key is required; scene processing cannot continue."
+        log(message)
+        if required:
+            raise ValueError("A Gemini API key is required to continue.")
+        return fallback
 
     def send(request: Request) -> tuple[int, str]:
         try:
@@ -197,16 +210,24 @@ def rewrite_prompts_with_gemini(
             )
             status, body = send(request)
             if status != 200:
-                message = f"GEMINI: prompt request HTTP {status}: {body}"
+                message = (
+                    f"GEMINI: prompt request HTTP {status}: "
+                    f"{body.replace(key, '[REDACTED]')}"
+                )
                 if status == 429:
-                    message += (
-                        "; rate limit or quota reached; using default prompts"
-                    )
+                    message += "; rate limit or quota reached"
+                if required:
+                    message += "; Gemini is required, so processing stopped"
                 else:
                     message += "; using default prompts"
                 log(message)
                 if status == 404:
                     log_available_models()
+                if required:
+                    raise _GeminiRequiredError(
+                        f"Gemini prompt request failed with HTTP {status}: "
+                        f"{body.replace(key, '[REDACTED]')}"
+                    )
                 return fallback
 
             response_data = json.loads(body)
@@ -223,10 +244,15 @@ def rewrite_prompts_with_gemini(
                         f"{len(scenes)} scenes; retrying once."
                     )
                     continue
-                log(
+                message = (
                     f"GEMINI: Gemini returned {len(prompts)} prompts for "
-                    f"{len(scenes)} scenes after retry; using default prompts."
+                    f"{len(scenes)} scenes after retry"
                 )
+                if required:
+                    message += "; Gemini is required, so processing stopped."
+                    log(message)
+                    raise _GeminiRequiredError(message)
+                log(message + "; using default prompts.")
                 return fallback
             if any(
                 not isinstance(prompt, str)
@@ -242,9 +268,21 @@ def rewrite_prompts_with_gemini(
                 "scenes. Prompts are ready for model input."
             )
             return [prompt.strip() for prompt in prompts]
+    except _GeminiRequiredError:
+        raise
     except Exception as exc:
+        safe_error = str(exc).replace(key, "[REDACTED]")
+        if required:
+            log(
+                "GEMINI: Prompt rewrite failed; processing stopped. "
+                f"Original error: {safe_error}"
+            )
+            raise RuntimeError(
+                "Gemini prompt rewrite failed; processing cannot continue. "
+                f"Original error: {safe_error}"
+            ) from exc
         log(
             "GEMINI: Prompt rewrite failed; using the default prompts. "
-            f"Original error: {exc}"
+            f"Original error: {safe_error}"
         )
     return fallback

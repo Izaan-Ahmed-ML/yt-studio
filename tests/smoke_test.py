@@ -468,12 +468,27 @@ def test_gemini_prompt_rewrite_and_safe_fallback():
     assert any("GEMINI: Connected" in message for message in success_logs)
     assert all("secret-key" not in message for message in success_logs)
 
+    required_logs = []
+    try:
+        rewrite_prompts_with_gemini(
+            scenes,
+            "cinematic style",
+            "",
+            log_callback=required_logs.append,
+        )
+    except ValueError as exc:
+        assert "API key is required" in str(exc)
+    else:
+        raise AssertionError("Required Gemini accepted an empty API key.")
+    assert any("API key is required" in message for message in required_logs)
+
     with patch.dict(os.environ, {}, clear=True):
         with patch("studio.scriptgen.urlopen", side_effect=fake_urlopen):
             default_prompts = rewrite_prompts_with_gemini(
                 scenes,
                 "cinematic style",
                 "secret-key",
+                required=False,
             )
     assert default_prompts == prompts
     assert observed[1].full_url.endswith(
@@ -496,6 +511,7 @@ def test_gemini_prompt_rewrite_and_safe_fallback():
             "secret-key",
             log_callback=mismatch_logs.append,
             script="Full script",
+            required=False,
         )
     assert mismatch_result == fallback
     assert mocked_urlopen.call_count == 2
@@ -539,6 +555,7 @@ def test_gemini_prompt_rewrite_and_safe_fallback():
             "cinematic style",
             "secret-key",
             log_callback=not_found_logs.append,
+            required=False,
         )
     assert not_found_result == fallback
     assert any(
@@ -569,6 +586,7 @@ def test_gemini_prompt_rewrite_and_safe_fallback():
             "cinematic style",
             "secret-key",
             log_callback=rate_logs.append,
+            required=False,
         )
     assert rate_result == fallback
     assert any(
@@ -580,6 +598,39 @@ def test_gemini_prompt_rewrite_and_safe_fallback():
     assert all("secret-key" not in message for message in (
         mismatch_logs + not_found_logs + rate_logs
     ))
+
+    strict_rate_limited = HTTPError(
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent",
+        429,
+        "Too Many Requests",
+        None,
+        io.BytesIO(b'{"error":"quota"}'),
+    )
+    strict_rate_logs = []
+    with patch(
+        "studio.scriptgen.urlopen",
+        side_effect=strict_rate_limited,
+    ):
+        try:
+            rewrite_prompts_with_gemini(
+                scenes,
+                "cinematic style",
+                "secret-key",
+                log_callback=strict_rate_logs.append,
+                required=True,
+            )
+        except RuntimeError as exc:
+            assert "HTTP 429" in str(exc)
+            assert "quota" in str(exc)
+        else:
+            raise AssertionError("Required Gemini fell back after HTTP 429.")
+    assert any(
+        "rate limit or quota reached" in message
+        and "processing stopped" in message
+        for message in strict_rate_logs
+    )
+    assert all("secret-key" not in message for message in strict_rate_logs)
 
 
 def test_image_settings_and_thumbnail():

@@ -90,12 +90,12 @@ def create_panel(config: StudioConfig):
         description="Model:",
     )
     gemini_status = widgets.HTML(
-        value="<small>Gemini not connected; default prompts will be used.</small>"
+        value="<b>Gemini API key required before scene processing.</b>"
     )
     gemini_key = widgets.Password(
         value="",
-        description="Gemini key:",
-        placeholder="Optional; held in memory only",
+        description="Gemini key (required):",
+        placeholder="Required; held in memory only",
     )
     video_frames = widgets.Dropdown(
         options=[13, 14, 25, 49, 81, 121],
@@ -122,6 +122,7 @@ def create_panel(config: StudioConfig):
     )
     log_lock = Lock()
     status = widgets.HTML(value="<b>Ready</b>")
+    gemini_ready = False
     scenes = []
     scene_widgets = {}
     redo_buttons = []
@@ -157,7 +158,40 @@ def create_panel(config: StudioConfig):
                 print(message)
 
     def run_task(action: Callable[[], None]) -> None:
-        _run_task(action, task_buttons, append_log)
+        try:
+            _run_task(action, task_buttons, append_log)
+        finally:
+            update_gemini_controls()
+
+    def update_gemini_controls() -> None:
+        for button in [image_button, clip_button, render_button, *redo_buttons]:
+            button.disabled = not gemini_ready
+
+    def require_gemini_ready() -> None:
+        if not gemini_ready:
+            gemini_status.value = (
+                "<b>Gemini connection required. Add a valid API key and "
+                "successfully split the script before processing scenes.</b>"
+            )
+            raise RuntimeError(
+                "Gemini is required. Enter a valid Gemini API key and split "
+                "the script successfully before generating or rendering."
+            )
+
+    def invalidate_gemini_for_script_change(change) -> None:
+        nonlocal gemini_ready
+        if gemini_ready:
+            gemini_ready = False
+            message = (
+                "GEMINI: Script or style changed; enter the API key and "
+                "split the script again before processing."
+            )
+            gemini_status.value = "<b>" + html.escape(message) + "</b>"
+            append_log(message)
+            update_gemini_controls()
+
+    script.observe(invalidate_gemini_for_script_change, names="value")
+    look.observe(invalidate_gemini_for_script_change, names="value")
 
     def release_image_generator() -> None:
         if image_generator is not None:
@@ -420,6 +454,7 @@ def create_panel(config: StudioConfig):
         if migrated:
             save_scenes()
         task_buttons[:] = base_task_buttons + redo_buttons
+        update_gemini_controls()
 
     def save_prompt(change, scene: dict) -> None:
         try:
@@ -478,38 +513,47 @@ def create_panel(config: StudioConfig):
     voice_upload.observe(save_voice, names="value")
 
     def split_scenes_action() -> None:
+        nonlocal scenes, gemini_ready
         api_key = gemini_key.value
-        gemini_key.value = ""
-        save_config()
-        nonlocal scenes
-        scenes = split_scenes(script.value)
-        for scene in scenes:
-            scene["prompt"] = build_prompt(scene, config.look)
-        if api_key.strip():
-            gemini_status.value = "<small>Checking Gemini and rewriting prompts…</small>"
-            prompts = rewrite_prompts_with_gemini(
-                scenes,
-                config.look,
-                api_key,
-                log_callback=append_log,
-                script=script.value,
-            )
-            for scene, prompt in zip(scenes, prompts):
-                scene["prompt"] = prompt
-        else:
+        gemini_ready = False
+        update_gemini_controls()
+        if not api_key.strip():
             gemini_status.value = (
-                "<small>Gemini not connected; default visual prompts are "
-                "being used.</small>"
+                "<b>Gemini API key required. No scenes were created.</b>"
             )
             append_log(
-                "GEMINI: No API key provided; default scene prompts will be used."
+                "GEMINI: API key is required; scene processing cannot continue."
             )
+            raise ValueError("A Gemini API key is required to split scenes.")
+        save_config()
+        pending_scenes = split_scenes(script.value)
+        if not pending_scenes:
+            raise ValueError("Enter a script before splitting scenes.")
+        for scene in pending_scenes:
+            scene["prompt"] = build_prompt(scene, config.look)
+        gemini_status.value = (
+            "<small>Checking Gemini and rewriting prompts…</small>"
+        )
+        prompts = rewrite_prompts_with_gemini(
+            pending_scenes,
+            config.look,
+            api_key,
+            log_callback=append_log,
+            script=script.value,
+            required=True,
+        )
+        for scene, prompt in zip(pending_scenes, prompts):
+            scene["prompt"] = prompt
+        scenes = pending_scenes
+        gemini_key.value = ""
+        gemini_ready = True
         clear_scene_outputs(config.project_root)
         save_scenes()
         render_scene_list()
         status.value = f"<b>{len(scenes)} scenes ready</b>"
 
     def generate_images_action() -> None:
+        require_gemini_ready()
         save_config()
         if not scenes:
             raise ValueError("Split the script first.")
@@ -524,6 +568,7 @@ def create_panel(config: StudioConfig):
         status.value = "<b>Keyframes ready</b>"
 
     def redo_scene(scene: dict) -> None:
+        require_gemini_ready()
         save_config()
         scene["seed"] = secrets.randbelow(2**31)
         save_scenes()
@@ -533,6 +578,7 @@ def create_panel(config: StudioConfig):
         append_log(f"Updated scene {scene['id']} keyframe.")
 
     def generate_clips_action() -> None:
+        require_gemini_ready()
         save_config()
         selected_scenes = [
             scene for scene in scenes
@@ -671,6 +717,7 @@ def create_panel(config: StudioConfig):
     def render_action() -> None:
         render_started = time.perf_counter()
         try:
+            require_gemini_ready()
             save_config()
             voice = config.project_root / "voice.wav"
             if not voice.is_file():
@@ -784,6 +831,7 @@ def create_panel(config: StudioConfig):
     render_button.on_click(lambda _: run_task(render_action))
     backup_button.on_click(lambda _: run_task(backup_action))
     restore_button.on_click(lambda _: run_task(restore_action))
+    update_gemini_controls()
 
     project_tab = widgets.VBox([
         widgets.HTML("<h3>Project settings</h3>"),
