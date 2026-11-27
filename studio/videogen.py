@@ -60,8 +60,13 @@ class VideoGenerator:
                 cache_dir=str(cache_root / "hub"),
             )
             self.pipeline.enable_model_cpu_offload()
-            self.pipeline.enable_vae_slicing()
-            self.pipeline.unet.enable_forward_chunking()
+            try:
+                self.pipeline.unet.enable_forward_chunking()
+            except Exception as exc:
+                self.log_callback(
+                    "NOTE: Could not enable UNet forward chunking; "
+                    f"continuing without it. Original error: {exc}"
+                )
         except Exception as exc:
             raise RuntimeError(
                 f"Could not load SVD XT from {self.model_id}. Check Kaggle "

@@ -8,7 +8,12 @@ from .assembly import (
     load_project_scenes,
     load_scene_images,
 )
-from .config import StudioConfig, backup_project, restore_project
+from .config import (
+    StudioConfig,
+    backup_project,
+    configure_model_cache,
+    restore_project,
+)
 from .scriptgen import (
     build_prompt,
     rewrite_prompts_with_gemini,
@@ -503,4 +508,8 @@ def create_panel(config: StudioConfig):
         log,
     ])
     display(ui)
+    try:
+        configure_model_cache(append_log)
+    except Exception as exc:
+        append_log(f"ERROR: {type(exc).__name__}: {exc}")
     return ui

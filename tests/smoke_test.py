@@ -327,6 +327,115 @@ def test_model_cache_path():
             )
 
 
+def test_kaggle_model_cache_selection_and_logging():
+    original_is_dir = Path.is_dir
+    log_messages = []
+
+    def fake_is_dir(path):
+        if path.as_posix().rstrip("/") == "/kaggle/working":
+            return True
+        if path.as_posix().rstrip("/") == "/content":
+            return False
+        return original_is_dir(path)
+
+    def fake_disk_usage(path):
+        if path.as_posix().rstrip("/") == "/tmp":
+            return SimpleNamespace(free=26 * 1024**3)
+        return SimpleNamespace(free=8 * 1024**3)
+
+    with patch.dict(os.environ, {}, clear=True):
+        with patch("studio.config.Path.is_dir", fake_is_dir):
+            with patch("studio.config.Path.mkdir"):
+                with patch("studio.config.shutil.disk_usage", fake_disk_usage):
+                    cache_root = configure_model_cache(log_messages.append)
+    assert cache_root.as_posix() == "/tmp/hf-cache"
+    assert any("/tmp/hf-cache" in message for message in log_messages)
+    assert any("8.0 GiB free" in message for message in log_messages)
+
+    log_messages.clear()
+
+    def low_tmp_disk_usage(path):
+        if path.as_posix().rstrip("/") == "/tmp":
+            return SimpleNamespace(free=25 * 1024**3)
+        return SimpleNamespace(free=4 * 1024**3)
+
+    with patch.dict(os.environ, {}, clear=True):
+        with patch("studio.config.Path.is_dir", fake_is_dir):
+            with patch("studio.config.Path.mkdir"):
+                with patch(
+                    "studio.config.shutil.disk_usage",
+                    low_tmp_disk_usage,
+                ):
+                    cache_root = configure_model_cache(log_messages.append)
+    assert cache_root.as_posix() == (
+        "/kaggle/working/.cache/huggingface"
+    )
+    assert any(message.startswith("WARNING:") for message in log_messages)
+    assert any("4.0 GiB free" in message for message in log_messages)
+
+
+def test_svd_pipeline_chunking_is_optional():
+    def fail_chunking():
+        raise RuntimeError("chunking unavailable")
+
+    class FakePipeline:
+        def __init__(self):
+            self.unet = SimpleNamespace(enable_forward_chunking=fail_chunking)
+
+        def enable_model_cpu_offload(self):
+            pass
+
+    pipeline = FakePipeline()
+
+    class FakeSvdPipeline:
+        @staticmethod
+        def from_pretrained(model_id, **kwargs):
+            assert model_id == VideoGenerator.model_id
+            assert kwargs["variant"] == "fp16"
+            return pipeline
+
+    def fake_device_properties(device):
+        assert device == 0
+        return SimpleNamespace(name="Test GPU", total_memory=16 * 1024**3)
+
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            current_device=lambda: 0,
+            get_device_properties=fake_device_properties,
+            device_count=lambda: 1,
+        ),
+        float16="float16",
+    )
+    messages = []
+    with tempfile.TemporaryDirectory() as directory:
+        with patch.dict(
+            sys.modules,
+            {
+                "torch": fake_torch,
+                "diffusers": SimpleNamespace(
+                    StableVideoDiffusionPipeline=FakeSvdPipeline
+                ),
+            },
+        ):
+            with patch(
+                "studio.videogen.configure_model_cache",
+                return_value=Path(directory),
+            ):
+                with patch(
+                    "studio.videogen.shutil.disk_usage",
+                    return_value=SimpleNamespace(free=10 * 1024**3),
+                ):
+                    generator = VideoGenerator(StudioConfig())
+                    generator.load(messages.append)
+    assert generator.pipeline is pipeline
+    assert any(
+        message.startswith("NOTE: Could not enable UNet forward chunking")
+        and "chunking unavailable" in message
+        for message in messages
+    )
+
+
 def test_svd_clip_encoding():
     if shutil.which("ffmpeg") is None:
         print("SKIP: SVD clip encoding; FFmpeg not installed")

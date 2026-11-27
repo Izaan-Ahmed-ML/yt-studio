@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 from pathlib import PurePosixPath
-from typing import BinaryIO
+import shutil
+from typing import BinaryIO, Callable
+import warnings
 import zipfile
 
 
@@ -78,14 +80,27 @@ def restore_project(archive_source: Path | BinaryIO, project_root: Path) -> None
         archive.extractall(project_root)
 
 
-def configure_model_cache() -> Path:
+def configure_model_cache(
+    log_callback: Callable[[str], None] | None = None,
+) -> Path:
     os.environ["HF_HUB_DISABLE_XET"] = "1"
 
     custom_root = os.environ.get("STUDIO_HF_HOME")
+    cache_warning = None
     if custom_root:
         cache_root = Path(custom_root).expanduser()
     elif Path("/kaggle/working").is_dir():
-        cache_root = Path("/kaggle/working/.cache/huggingface")
+        kaggle_cache = Path("/kaggle/working/.cache/huggingface")
+        tmp_path = Path("/tmp")
+        tmp_free = shutil.disk_usage(tmp_path).free
+        if tmp_free > 25 * 1024**3:
+            cache_root = tmp_path / "hf-cache"
+        else:
+            cache_root = kaggle_cache
+            cache_warning = (
+                f"Kaggle /tmp has only {tmp_free / 1024**3:.1f} GiB free; "
+                f"using {cache_root} instead of /tmp/hf-cache."
+            )
     elif Path("/content").is_dir():
         cache_root = Path("/content/.cache/huggingface")
     else:
@@ -94,9 +109,19 @@ def configure_model_cache() -> Path:
     cache_root.mkdir(parents=True, exist_ok=True)
     hub_cache = cache_root / "hub"
     hub_cache.mkdir(parents=True, exist_ok=True)
+    free_gib = shutil.disk_usage(cache_root).free / 1024**3
 
     os.environ["HF_HOME"] = str(cache_root)
     os.environ["HF_HUB_CACHE"] = str(hub_cache)
     os.environ["HUGGINGFACE_HUB_CACHE"] = str(hub_cache)
     os.environ["TRANSFORMERS_CACHE"] = str(hub_cache)
+    if cache_warning:
+        if log_callback is not None:
+            log_callback(f"WARNING: {cache_warning}")
+        else:
+            warnings.warn(cache_warning, RuntimeWarning, stacklevel=2)
+    if log_callback is not None:
+        log_callback(
+            f"MODEL CACHE: Using {cache_root}; {free_gib:.1f} GiB free."
+        )
     return cache_root
