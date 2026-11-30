@@ -814,17 +814,24 @@ class Wan22VideoGenerator:
     @staticmethod
     def _failure_trace(output: str) -> str:
         lines = output.splitlines()
-        wrapper_index = None
-        for index, line in enumerate(lines):
-            if line.strip() != "Traceback (most recent call last):":
-                continue
-            if any(
-                "torch/distributed/launcher/api.py" in item
-                or "torch.distributed/launcher/api.py" in item
-                for item in lines[index:index + 12]
-            ):
-                wrapper_index = index
+        child_error_index = next(
+            (
+                index for index, line in enumerate(lines)
+                if "torch.distributed.elastic.multiprocessing.errors."
+                "ChildFailedError" in line
+            ),
+            None,
+        )
+        if child_error_index is None:
+            return "\n".join(lines[-30:])
 
+        wrapper_index = next(
+            (
+                index for index in range(child_error_index - 1, -1, -1)
+                if lines[index].strip() == "Traceback (most recent call last):"
+            ),
+            None,
+        )
         if wrapper_index is None:
             return "\n".join(lines[-30:])
 
