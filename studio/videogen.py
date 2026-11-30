@@ -780,7 +780,11 @@ class Wan22VideoGenerator:
         )
 
     @staticmethod
-    def _failure_summary(output: str, phase: str) -> str:
+    def _failure_summary(
+        output: str,
+        phase: str,
+        returncode: int,
+    ) -> str:
         if Wan22VideoGenerator._is_cuda_oom(output):
             gpu_match = re.search(
                 r"(?:cuda:|local_rank\s*[:= ]\s*|rank\s*[:= ]?\s*)(\d+)",
@@ -791,7 +795,49 @@ class Wan22VideoGenerator:
             if phase == "text encoder" or "t5.py" in output.casefold():
                 return f"CUDA OOM on GPU{gpu} in text encoder"
             return f"CUDA OOM on GPU{gpu} in Wan2.2 generation"
-        return f"Wan2.2 {phase} failed"
+
+        root_cause = output.split("Root Cause (first observed failure):")[-1]
+        child_failure = re.search(
+            r"rank\s*:\s*(\d+).*?exitcode\s*:\s*(-?\d+).*?"
+            r"Signal\s+\d+\s+\((SIG[A-Z]+)\)",
+            root_cause,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if child_failure:
+            rank, child_exit, signal = child_failure.groups()
+            return (
+                f"Wan2.2 worker rank {rank} terminated with {signal} "
+                f"(exit code {child_exit})"
+            )
+        return f"Wan2.2 {phase} failed (exit code {returncode})"
+
+    @staticmethod
+    def _failure_trace(output: str) -> str:
+        lines = output.splitlines()
+        wrapper_index = None
+        for index, line in enumerate(lines):
+            if line.strip() != "Traceback (most recent call last):":
+                continue
+            if any(
+                "torch/distributed/launcher/api.py" in item
+                or "torch.distributed/launcher/api.py" in item
+                for item in lines[index:index + 12]
+            ):
+                wrapper_index = index
+
+        if wrapper_index is None:
+            return "\n".join(lines[-30:])
+
+        root_index = next(
+            (
+                index for index, line in enumerate(lines)
+                if "Root Cause (first observed failure):" in line
+            ),
+            None,
+        )
+        worker_lines = lines[max(0, wrapper_index - 20):wrapper_index]
+        root_lines = lines[root_index:][-10:] if root_index is not None else []
+        return "\n".join((worker_lines + root_lines)[-30:])
 
     def _run_worker_command(
         self,
@@ -810,10 +856,10 @@ class Wan22VideoGenerator:
         )
         output = result.stdout or ""
         if result.returncode != 0:
-            trace = "\n".join(output.splitlines()[-30:])
-            summary = self._failure_summary(output, phase)
-            if not self._is_cuda_oom(output):
-                summary += f" (exit code {result.returncode})"
+            trace = self._failure_trace(output)
+            summary = self._failure_summary(
+                output, phase, result.returncode
+            )
             raise RuntimeError(
                 f"{summary}\n{trace}".rstrip()
             )

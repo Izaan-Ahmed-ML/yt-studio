@@ -1267,6 +1267,39 @@ def test_wan22_oom_fallback_and_trace_tail():
         else:
             raise AssertionError("Empty encoder failure should show its code.")
 
+    elastic_output = "\n".join(
+        [f"worker diagnostic {index}" for index in range(25)]
+        + [
+            "Traceback (most recent call last):",
+            '  File "/usr/local/lib/python3.13/torch/distributed/launcher/api.py", line 317',
+            "torch.distributed.elastic.multiprocessing.errors.ChildFailedError:",
+            "Root Cause (first observed failure):",
+            "[0]:",
+            "  rank      : 0 (local_rank: 0)",
+            "  exitcode  : -6",
+            "  traceback : Signal 6 (SIGABRT) received",
+        ]
+    )
+    with patch(
+        "studio.videogen.subprocess.run",
+        return_value=SimpleNamespace(returncode=1, stdout=elastic_output),
+    ):
+        try:
+            generator._run_worker_command(
+                ["python", "-m", "torch.distributed.run"], {}, ".", "Wan2.2"
+            )
+        except RuntimeError as exc:
+            lines = str(exc).splitlines()
+            assert lines[0] == (
+                "Wan2.2 worker rank 0 terminated with SIGABRT "
+                "(exit code -6)"
+            )
+            assert "worker diagnostic 24" in lines
+            assert "launcher/api.py" not in "\n".join(lines)
+            assert any("Signal 6 (SIGABRT) received" in line for line in lines)
+        else:
+            raise AssertionError("Elastic abort should identify its child.")
+
 
 def test_svd_clip_encoding():
     if shutil.which("ffmpeg") is None:
