@@ -32,6 +32,7 @@ class StudioConfig:
     guidance: float = 7.0
     video_frames: int = 25
     video_steps: int = 20
+    clip_quality: str = "standard"
     video_fps: int = 7
     target_lufs: float = -14.0
 

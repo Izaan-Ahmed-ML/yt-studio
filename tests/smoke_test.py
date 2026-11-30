@@ -1049,11 +1049,11 @@ def test_wan22_keyframe_generator():
     else:
         raise AssertionError("Wan2.2 should reject unsupported frame counts.")
 
-    calls = {}
+    calls = {"commands": [], "requests": []}
     messages = []
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        project = root / "project"
+        project = root / "wan22-test"
         image_dir = project / "images"
         image_dir.mkdir(parents=True)
         (image_dir / "scene-002.png").write_bytes(b"keyframe")
@@ -1071,15 +1071,26 @@ def test_wan22_keyframe_generator():
             generator.runtime_path = root / "official-runtime"
 
             def fake_run(command, **kwargs):
+                calls["commands"].append(command)
                 request_path = Path(command[command.index("--request") + 1])
                 request = json.loads(request_path.read_text(encoding="utf-8"))
-                calls["command"] = command
-                calls["env"] = kwargs["env"]
-                calls["request"] = request
-                for scene in request["scenes"]:
-                    output = Path(scene["output"])
-                    output.parent.mkdir(parents=True, exist_ok=True)
-                    output.write_bytes(b"clip")
+                calls["requests"].append(request)
+                if "studio.wan22_encode" in command:
+                    embedding_dir = Path(
+                        command[command.index("--embedding-dir") + 1]
+                    )
+                    embedding_dir.mkdir(parents=True, exist_ok=True)
+                    for scene in request["scenes"]:
+                        (embedding_dir / f"scene-{scene['id']}.pt").write_bytes(
+                            b"embeddings"
+                        )
+                else:
+                    calls["worker_env"] = kwargs["env"]
+                    calls["worker_command"] = command
+                    for scene in request["scenes"]:
+                        output = Path(scene["output"])
+                        output.parent.mkdir(parents=True, exist_ok=True)
+                        output.write_bytes(b"clip")
                 return SimpleNamespace(
                     returncode=0,
                     stdout="Wan2.2 worker completed\n",
@@ -1096,21 +1107,42 @@ def test_wan22_keyframe_generator():
                     log_callback=messages.append,
                 )
                 clip_bytes = clips[0].read_bytes()
+            config.clip_quality = "draft"
+            with patch("studio.videogen.subprocess.run", side_effect=fake_run):
+                generator.generate_many([{
+                        "id": 2,
+                        "seed": 77,
+                        "prompt": "A calm ocean at dawn",
+                        "text": "The sun rises over the sea.",
+                    }])
 
-    scene_job = calls["request"]["scenes"][0]
+    request = calls["requests"][1]
+    scene_job = request["scenes"][0]
     assert clips[0].name == "scene-002.mp4"
     assert clip_bytes == b"clip"
     assert "A calm ocean at dawn" in scene_job["prompt"]
     assert "The sun rises over the sea." in scene_job["prompt"]
     assert scene_job["image"].endswith("scene-002.png")
     assert scene_job["seed"] == 77
-    assert calls["request"]["aspect"] == "9:16"
-    assert calls["request"]["frame_count"] == 25
-    assert calls["request"]["steps"] == config.video_steps
-    assert "--nproc_per_node=2" in calls["command"]
-    assert calls["env"]["OMP_NUM_THREADS"] == "1"
+    assert request["aspect"] == "9:16"
+    assert request["frame_count"] == 25
+    assert request["steps"] == config.video_steps
+    assert request["max_area"] == 1280 * 704
+    assert request["shift"] == 5.0
+    assert calls["commands"][0].count("studio.wan22_encode") == 1
+    assert "studio.wan22_encode" not in calls["commands"][1]
+    assert "--nproc_per_node=2" in calls["worker_command"]
+    assert calls["worker_env"]["OMP_NUM_THREADS"] == "1"
+    assert calls["worker_env"]["PYTORCH_CUDA_ALLOC_CONF"] == (
+        "expandable_segments:True"
+    )
     assert any("Wan2.2 worker completed" in message for message in messages)
     assert SCENE_MODE_WAN_IMAGE_TO_VIDEO == "wan_image_to_video"
+
+    draft_request = calls["requests"][3]
+    assert draft_request["max_area"] == Wan22VideoGenerator.draft_max_area
+    assert draft_request["steps"] < config.video_steps
+    assert draft_request["shift"] == 3.0
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -1130,6 +1162,95 @@ def test_wan22_keyframe_generator():
                 assert "scene 1" in str(exc)
             else:
                 raise AssertionError("Missing Wan2.2 keyframe was accepted.")
+
+
+def test_wan22_oom_fallback_and_trace_tail():
+    messages = []
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        project = root / "wan22-fallback"
+        image_dir = project / "images"
+        image_dir.mkdir(parents=True)
+        (image_dir / "scene-001.png").write_bytes(b"keyframe")
+        config = StudioConfig(project_name="wan22-fallback")
+        with patch.dict(os.environ, {"STUDIO_PROJECT_ROOT": str(root)}):
+            generator = Wan22VideoGenerator(config)
+            generator.model_path = root / "model-snapshot"
+            generator.runtime_path = root / "official-runtime"
+            commands = []
+
+            def fake_run(command, **kwargs):
+                commands.append((command, kwargs["env"]))
+                request_path = Path(command[command.index("--request") + 1])
+                request = json.loads(request_path.read_text(encoding="utf-8"))
+                if "studio.wan22_encode" in command:
+                    embedding_dir = Path(
+                        command[command.index("--embedding-dir") + 1]
+                    )
+                    embedding_dir.mkdir(parents=True, exist_ok=True)
+                    (embedding_dir / "scene-1.pt").write_bytes(b"embeddings")
+                    return SimpleNamespace(returncode=0, stdout="")
+                if "--single-gpu" not in command:
+                    return SimpleNamespace(
+                        returncode=1,
+                        stdout=(
+                            "torch.OutOfMemoryError: CUDA out of memory on "
+                            "cuda:1\n"
+                        ),
+                    )
+                output = Path(request["scenes"][0]["output"])
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_bytes(b"fallback clip")
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="single GPU fallback completed\n",
+                )
+
+            with patch(
+                "studio.videogen.subprocess.run", side_effect=fake_run
+            ):
+                clips = generator.generate_many(
+                    [{
+                        "id": 1,
+                        "seed": 7,
+                        "prompt": "A visual",
+                        "text": "",
+                    }],
+                    log_callback=messages.append,
+                )
+
+            assert clips[0].read_bytes() == b"fallback clip"
+            assert len(commands) == 3
+            assert commands[1][1]["PYTORCH_CUDA_ALLOC_CONF"] == (
+                "expandable_segments:True"
+            )
+            assert commands[2][1]["CUDA_VISIBLE_DEVICES"] == "0"
+            assert "--single-gpu" in commands[2][0]
+            assert any("FALLBACK:" in message for message in messages)
+
+    generator = Wan22VideoGenerator(StudioConfig())
+    trace = ["CUDA out of memory on cuda:1"] + [
+        f"trace-{index}" for index in range(35)
+    ]
+    with patch(
+        "studio.videogen.subprocess.run",
+        return_value=SimpleNamespace(
+            returncode=1,
+            stdout="\n".join(trace),
+        ),
+    ):
+        try:
+            generator._run_worker_command(
+                ["python", "-m", "worker"], {}, ".", "Wan2.2"
+            )
+        except RuntimeError as exc:
+            lines = str(exc).splitlines()
+            assert lines[0] == "CUDA OOM on GPU1 in Wan2.2 generation"
+            assert len(lines[1:]) == 30
+            assert lines[1] == "trace-5"
+            assert lines[-1] == "trace-34"
+        else:
+            raise AssertionError("Worker OOM should report a trace tail.")
 
 
 def test_svd_clip_encoding():
@@ -1263,6 +1384,8 @@ if __name__ == "__main__":
     test_project_backup_and_restore()
     test_model_cache_path()
     test_wan_video_generator()
+    test_wan22_keyframe_generator()
+    test_wan22_oom_fallback_and_trace_tail()
     test_svd_clip_encoding()
     test_ffmpeg()
     test_slideshow_render()

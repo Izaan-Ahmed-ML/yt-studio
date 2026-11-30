@@ -110,6 +110,17 @@ def create_panel(config: StudioConfig):
         description="Video steps:",
         continuous_update=False,
     )
+    clip_quality = widgets.Dropdown(
+        options=[("Standard", "standard"), ("Draft", "draft")],
+        value=getattr(config, "clip_quality", "standard"),
+        description="Wan2.2 quality:",
+    )
+    clip_quality_help = widgets.HTML(
+        value=(
+            "<small>Draft uses a smaller image area and fewer diffusion "
+            "steps. Applies to Wan2.2 TI2V-5B clips.</small>"
+        )
+    )
 
     script = widgets.Textarea(
         value="",
@@ -257,6 +268,7 @@ def create_panel(config: StudioConfig):
         config.target_lufs = target_lufs.value
         config.video_frames = video_frames.value
         config.video_steps = video_steps.value
+        config.clip_quality = clip_quality.value
         config.apply_aspect()
         root = config.project_root
         root.mkdir(parents=True, exist_ok=True)
@@ -276,6 +288,7 @@ def create_panel(config: StudioConfig):
                 "height": config.height,
                 "video_frames": config.video_frames,
                 "video_steps": config.video_steps,
+                "clip_quality": config.clip_quality,
                 "target_lufs": config.target_lufs,
             }, indent=2),
             encoding="utf-8",
@@ -616,13 +629,50 @@ def create_panel(config: StudioConfig):
                 "missing scene(s): "
                 + ", ".join(str(scene_id) for scene_id in missing)
             )
+        fallback_scene_ids = set()
+
+        def fallback_to_still(
+            scene: dict,
+            exc: Exception,
+            log_error: bool = True,
+        ) -> None:
+            scene_id = int(scene["id"])
+            clip_path = (
+                config.project_root
+                / "clips"
+                / f"scene-{scene_id:03d}.mp4"
+            )
+            clip_path.unlink(missing_ok=True)
+            scene["video_mode"] = SCENE_MODE_STILL
+            scene["clip"] = False
+            fallback_scene_ids.add(scene_id)
+            if log_error:
+                append_log(
+                    f"ERROR: Clip generation failed for scene {scene_id} "
+                    f"({type(exc).__name__}): {exc}"
+                )
+            append_log(
+                f"CLIP FALLBACK: Scene {scene_id} will render in Still mode "
+                "with zoom/pan on its keyframe."
+            )
+
         import torch
 
         if not torch.cuda.is_available():
-            raise RuntimeError(
-                "Video generation requires a CUDA GPU runtime."
-            )
+            error = RuntimeError("Video generation requires a CUDA GPU runtime.")
+            for scene in selected_scenes:
+                fallback_to_still(scene, error)
+            save_scenes()
+            status.value = "<b>Clips unavailable; rendering stills</b>"
+            return
         release_image_generator()
+        for scene in selected_scenes:
+            old_clip = (
+                config.project_root
+                / "clips"
+                / f"scene-{scene['id']:03d}.mp4"
+            )
+            old_clip.unlink(missing_ok=True)
 
         if image_to_video_scenes:
             worker_count = min(
@@ -652,7 +702,12 @@ def create_panel(config: StudioConfig):
             ) -> None:
                 generator = device_generators[device_id]
                 try:
-                    generator.load(log_callback=append_log)
+                    try:
+                        generator.load(log_callback=append_log)
+                    except Exception as exc:
+                        for scene in device_scenes:
+                            fallback_to_still(scene, exc)
+                        return
                     for scene in device_scenes:
                         keyframe = (
                             config.project_root
@@ -664,35 +719,58 @@ def create_panel(config: StudioConfig):
                             f"{scene['id']} ({config.video_frames} frames) "
                             f"on cuda:{device_id}; the scene prompt is ignored."
                         )
-                        clip = generator.generate(
-                            scene, keyframe, log_callback=append_log
-                        )
-                        append_log(f"Saved animated clip: {clip}")
+                        try:
+                            clip = generator.generate(
+                                scene, keyframe, log_callback=append_log
+                            )
+                            append_log(f"Saved animated clip: {clip}")
+                        except Exception as exc:
+                            fallback_to_still(scene, exc)
                 finally:
                     generator.unload()
 
             with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                futures = [
+                futures = {
                     executor.submit(
                         generate_on_device, device_id, device_scenes
-                    )
+                    ): device_scenes
                     for device_id, device_scenes in assignments.items()
-                ]
+                }
                 for future in as_completed(futures):
-                    future.result()
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        for scene in futures[future]:
+                            clip_path = (
+                                config.project_root
+                                / "clips"
+                                / f"scene-{scene['id']:03d}.mp4"
+                            )
+                            if not clip_path.is_file():
+                                fallback_to_still(scene, exc)
 
         if text_to_video_scenes:
             generator = get_video_generator(SCENE_MODE_TEXT_TO_VIDEO)
             try:
-                generator.load(log_callback=append_log)
-                for scene in text_to_video_scenes:
-                    append_log(
-                        f"Generating Wan2.1 text-to-video clip for scene "
-                        f"{scene['id']} ({config.video_frames} frames); "
-                        "the keyframe is ignored."
-                    )
-                    clip = generator.generate(scene, log_callback=append_log)
-                    append_log(f"Saved animated clip: {clip}")
+                try:
+                    generator.load(log_callback=append_log)
+                except Exception as exc:
+                    for scene in text_to_video_scenes:
+                        fallback_to_still(scene, exc)
+                else:
+                    for scene in text_to_video_scenes:
+                        append_log(
+                            f"Generating Wan2.1 text-to-video clip for scene "
+                            f"{scene['id']} ({config.video_frames} frames); "
+                            "the keyframe is ignored."
+                        )
+                        try:
+                            clip = generator.generate(
+                                scene, log_callback=append_log
+                            )
+                            append_log(f"Saved animated clip: {clip}")
+                        except Exception as exc:
+                            fallback_to_still(scene, exc)
             finally:
                 generator.unload()
 
@@ -704,14 +782,45 @@ def create_panel(config: StudioConfig):
                     "image-to-video using two CUDA GPUs. The approved "
                     "keyframes condition the generated clips."
                 )
-                clips = generator.generate_many(
-                    wan_image_to_video_scenes,
-                    log_callback=append_log,
-                )
-                for clip in clips:
-                    append_log(f"Saved Wan2.2 keyframe-conditioned clip: {clip}")
+                try:
+                    clips = generator.generate_many(
+                        wan_image_to_video_scenes,
+                        log_callback=append_log,
+                    )
+                    for clip in clips:
+                        append_log(
+                            f"Saved Wan2.2 keyframe-conditioned clip: {clip}"
+                        )
+                except Exception as exc:
+                    detail = str(exc)
+                    if detail.startswith(("CUDA OOM", "Wan2.2 ")):
+                        append_log(detail)
+                    else:
+                        append_log(
+                            f"ERROR: Wan2.2 clip generation failed "
+                            f"({type(exc).__name__}): {exc}"
+                        )
+                    for scene in wan_image_to_video_scenes:
+                        clip_path = (
+                            config.project_root
+                            / "clips"
+                            / f"scene-{scene['id']:03d}.mp4"
+                        )
+                        if not clip_path.is_file():
+                            fallback_to_still(scene, exc, log_error=False)
             finally:
                 generator.unload()
+        if fallback_scene_ids:
+            save_scenes()
+            for scene_id in fallback_scene_ids:
+                scene_control = scene_widgets.get(scene_id)
+                if scene_control is not None:
+                    scene_control["mode"].value = SCENE_MODE_STILL
+            append_log(
+                "CLIP FALLBACK SUMMARY: scenes rendered in Still mode: "
+                + ", ".join(str(scene_id) for scene_id in sorted(fallback_scene_ids))
+                + "."
+            )
         status.value = "<b>Animated clips ready</b>"
 
     def render_action() -> None:
@@ -738,6 +847,30 @@ def create_panel(config: StudioConfig):
                 scene.get("video_mode", SCENE_MODE_STILL)
                 for scene in manifest_scenes
             ]
+            missing_clip_ids = []
+            for index, (scene_id, mode) in enumerate(
+                zip(scene_ids, scene_modes)
+            ):
+                clip_path = (
+                    config.project_root
+                    / "clips"
+                    / f"scene-{scene_id:03d}.mp4"
+                )
+                if mode != SCENE_MODE_STILL and not clip_path.is_file():
+                    manifest_scenes[index]["video_mode"] = SCENE_MODE_STILL
+                    manifest_scenes[index]["clip"] = False
+                    scene_modes[index] = SCENE_MODE_STILL
+                    missing_clip_ids.append(scene_id)
+            if missing_clip_ids:
+                scenes[:] = manifest_scenes
+                save_scenes()
+                render_scene_list()
+                append_log(
+                    "CLIP FALLBACK: missing clip(s) switched to Still mode "
+                    "with keyframe zoom/pan for scene(s): "
+                    + ", ".join(str(scene_id) for scene_id in missing_clip_ids)
+                    + "."
+                )
             clips = {
                 scene_id: (
                     config.project_root
@@ -854,7 +987,8 @@ def create_panel(config: StudioConfig):
         voice_status,
         video_title,
         target_lufs,
-        widgets.HBox([video_frames, video_steps]),
+        widgets.HBox([video_frames, video_steps, clip_quality]),
+        clip_quality_help,
         widgets.HBox([image_button, clip_button, render_button]),
     ])
     tabs = widgets.Tab([project_tab, script_tab, render_tab])

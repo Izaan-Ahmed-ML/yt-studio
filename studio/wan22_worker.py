@@ -17,6 +17,7 @@ def _arguments():
     parser.add_argument("--request", required=True)
     parser.add_argument("--runtime-root", required=True)
     parser.add_argument("--output-fps", required=True, type=int)
+    parser.add_argument("--single-gpu", action="store_true")
     return parser.parse_args()
 
 
@@ -33,7 +34,6 @@ def _install_t4_runtime(runtime_root: Path):
     from wan.configs import WAN_CONFIGS
     from wan.distributed import fsdp
     from wan.modules.model import WanModel
-    from wan.modules import t5 as wan_t5
 
     rank = int(os.environ.get("RANK", "0"))
     original_from_pretrained = WanModel.from_pretrained.__func__
@@ -100,70 +100,46 @@ def _install_t4_runtime(runtime_root: Path):
 
     ti2v.shard_model = shard_model_fp16
 
-    def init_t5_fp16(
-        encoder_model,
-        text_len,
-        dtype=torch.float16,
-        device=torch.device("cpu"),
-        checkpoint_path=None,
-        tokenizer_path=None,
-        shard_fn=None,
-    ):
-        if shard_fn is None:
-            raise RuntimeError(
-                "Wan2.2 T5 must be initialized with dual-GPU FSDP."
-            )
-        encoder_model.text_len = text_len
-        encoder_model.dtype = dtype
-        encoder_model.device = device
-        encoder_model.checkpoint_path = checkpoint_path
-        encoder_model.tokenizer_path = tokenizer_path
-        model = wan_t5.umt5_xxl(
-            encoder_only=True,
-            return_tokenizer=False,
-            dtype=dtype,
-            device="meta",
-        ).eval().requires_grad_(False)
-        if rank == 0:
-            print(
-                "WAN22 rank 0: memory-mapped T5 checkpoint load begins.",
-                flush=True,
-            )
-            state_dict = torch.load(
-                checkpoint_path,
+    class CachedTextEncoder:
+        def __init__(self, *args, **kwargs):
+            self.embedding_dir = None
+            self.scene_id = None
+            self.cached = None
+
+        def set_scene(self, scene_id, embedding_dir):
+            self.scene_id = scene_id
+            embedding_path = Path(embedding_dir) / f"scene-{scene_id}.pt"
+            if not embedding_path.is_file():
+                raise FileNotFoundError(
+                    f"Cached prompt embeddings missing for scene {scene_id}: "
+                    f"{embedding_path}"
+                )
+            self.cached = torch.load(
+                embedding_path,
                 map_location="cpu",
-                mmap=True,
                 weights_only=True,
             )
-            for name, value in state_dict.items():
-                if torch.is_floating_point(value) and value.dtype != dtype:
-                    state_dict[name] = value.to(dtype=dtype)
-            model.load_state_dict(state_dict, assign=True)
-            del state_dict
-            gc.collect()
-            print(
-                "WAN22 rank 0: T5 weights loaded as FP16; distributing "
-                "shards.",
-                flush=True,
-            )
-        else:
-            print(
-                "WAN22 rank 1: T5 initialized on meta; waiting for FP16 "
-                "FSDP weights.",
-                flush=True,
-            )
-        encoder_model.model = shard_fn(
-            model,
-            sync_module_states=True,
-            param_init_fn=initialize_meta_module,
-        )
-        encoder_model.tokenizer = wan_t5.HuggingfaceTokenizer(
-            name=tokenizer_path,
-            seq_len=text_len,
-            clean="whitespace",
-        )
 
-    ti2v.T5EncoderModel.__init__ = init_t5_fp16
+        def __call__(self, prompts, device):
+            if self.cached is None:
+                raise RuntimeError(
+                    "Cached prompt embeddings were not loaded for the scene."
+                )
+            results = []
+            for prompt in prompts:
+                if prompt == self.cached["prompt"]:
+                    value = self.cached["context"]
+                elif prompt == self.cached["negative_prompt"]:
+                    value = self.cached["context_null"]
+                else:
+                    raise KeyError(
+                        f"No cached Wan2.2 embedding for prompt in scene "
+                        f"{self.scene_id}: {prompt!r}"
+                    )
+                results.append(value.to(device))
+            return results
+
+    ti2v.T5EncoderModel = CachedTextEncoder
 
     original_vae = ti2v.Wan2_2_VAE
 
@@ -188,10 +164,11 @@ def main() -> None:
 
     if not torch.cuda.is_available():
         raise RuntimeError("Wan2.2 worker requires CUDA.")
-    local_rank = int(os.environ["LOCAL_RANK"])
-    rank = int(os.environ["RANK"])
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    rank = int(os.environ.get("RANK", "0"))
     torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="nccl")
+    if not args.single_gpu:
+        dist.init_process_group(backend="nccl")
 
     request = json.loads(Path(args.request).read_text(encoding="utf-8"))
     torch, wan_configs, wan_class = _install_t4_runtime(
@@ -209,18 +186,21 @@ def main() -> None:
             checkpoint_dir=request["model_dir"],
             device_id=local_rank,
             rank=rank,
-            t5_fsdp=True,
-            dit_fsdp=True,
+            t5_fsdp=False,
+            dit_fsdp=not args.single_gpu,
             use_sp=False,
-            t5_cpu=False,
-            init_on_cpu=False,
-            convert_model_dtype=False,
+            t5_cpu=True,
+            init_on_cpu=args.single_gpu,
+            convert_model_dtype=args.single_gpu,
         )
         width, height = (
             (704, 1280) if request["aspect"] == "9:16" else (1280, 704)
         )
-        for scene in request["scenes"]:
+        for scene_index, scene in enumerate(request["scenes"]):
             scene_started = time.perf_counter()
+            generator.text_encoder.set_scene(
+                scene["id"], request["embedding_dir"]
+            )
             torch.cuda.reset_peak_memory_stats(local_rank)
             with Image.open(scene["image"]) as image_source:
                 image = image_source.convert("RGB")
@@ -229,23 +209,26 @@ def main() -> None:
                     input_prompt=scene["prompt"],
                     img=image,
                     size=(width, height),
-                    max_area=width * height,
+                    max_area=request["max_area"],
                     frame_num=request["frame_count"],
-                    shift=5.0,
+                    shift=request["shift"],
                     sample_solver="unipc",
                     sampling_steps=request["steps"],
                     guide_scale=5.0,
                     seed=scene["seed"],
-                    offload_model=False,
+                    offload_model=args.single_gpu,
                 )
 
             torch.cuda.synchronize(local_rank)
-            peak_gib = torch.cuda.max_memory_allocated(local_rank) / 1024**3
-            print(
-                f"WAN22 GPU DEBUG scene {scene['id']}: cuda:{local_rank} "
-                f"peak allocated VRAM {peak_gib:.1f} GiB.",
-                flush=True,
-            )
+            if scene_index == 0:
+                peak_gib = (
+                    torch.cuda.max_memory_allocated(local_rank) / 1024**3
+                )
+                print(
+                    f"WAN22 GPU DEBUG after first scene: cuda:{local_rank} "
+                    f"peak allocated VRAM {peak_gib:.1f} GiB.",
+                    flush=True,
+                )
             if rank == 0:
                 video = video.detach().float().cpu().clamp(-1, 1)
                 frames = [
@@ -272,7 +255,8 @@ def main() -> None:
                     f"{time.perf_counter() - scene_started:.1f}s.",
                     flush=True,
                 )
-            dist.barrier()
+            if dist.is_initialized():
+                dist.barrier()
             del video
             if rank == 0:
                 del frames
@@ -283,7 +267,8 @@ def main() -> None:
             del generator
         gc.collect()
         torch.cuda.empty_cache()
-        dist.destroy_process_group()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":

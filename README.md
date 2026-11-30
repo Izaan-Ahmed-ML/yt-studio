@@ -19,7 +19,8 @@ studio/
   scriptgen.py    # scene splitting and prompt generation
   imagegen.py     # SSD-1B, Z-Image, and SDXL keyframe backends
   videogen.py     # Wan2.1/2.2 video and SVD XT image-to-video backends
-  wan22_worker.py # Official Wan2.2 dual-GPU FP16 worker
+  wan22_encode.py # One-GPU FP16 prompt encoding in a short-lived process
+  wan22_worker.py # Wan2.2 cached-prompt video generation worker
   assembly.py     # Whisper captions and FFmpeg assembly
   panel.py        # notebook control panel
 notebooks/
@@ -38,7 +39,7 @@ tests/
 
 Still (zoom/pan) is the default scene mode. Wan2.1 T2V 1.3B generates clips from each scene's visual prompt and narration text, uses FP16, and balances pipeline components across available CUDA GPUs. It is text-to-video and ignores the keyframe, so its content can differ from the approved image. Wan frame counts must be in `4*k+1` format.
 
-Wan2.2 TI2V-5B is available as **Animate keyframe with Wan2.2 (dual GPU)**. It uses the official [Wan2.2 runtime](https://github.com/Wan-Video/Wan2.2) and passes the approved scene image to its image-conditioned generation path. The selective Hugging Face checkpoint download is approximately 34.2 GB; only weights, configuration, and tokenizer files are fetched. Generation uses FP16, 4*k+1 frames, and both visible CUDA GPUs through FSDP. This path is experimental on dual 16 GB T4s: the actual Kaggle VRAM use and seconds per clip have not yet been measured, and the checkpoint requires at least 34 GiB free in the cache. Use `STUDIO_WAN22_CACHE` to select a different temporary cloud-runtime cache. The Log box reports the per-GPU peak memory and measured time for each scene when run. The project keeps NumPy 2.x for compatibility with Kaggle's preinstalled binary packages; do not install Wan's full requirements file, which would downgrade NumPy.
+Wan2.2 TI2V-5B is available as **Animate keyframe with Wan2.2 (dual GPU)**. It uses the official [Wan2.2 runtime](https://github.com/Wan-Video/Wan2.2) and passes the approved scene image to its image-conditioned generation path. The selective Hugging Face checkpoint download is approximately 34.2 GB; only weights, configuration, and tokenizer files are fetched. Prompts are encoded by UMT5-XXL in FP16 on one GPU in a separate process, which exits before video generation; the worker uses cached embeddings and keeps DiT FSDP across both visible GPUs. This path is experimental on dual 16 GB T4s and requires at least 34 GiB free in the cache. Use `STUDIO_WAN22_CACHE` to select a different temporary cloud-runtime cache. The Log box reports peak allocated VRAM per GPU after the first scene and generation seconds per scene. **Draft** uses a smaller image area and fewer diffusion steps. If dual-GPU generation hits CUDA OOM, it retries once on a single GPU with Wan's low-VRAM options; scenes whose clips still fail are switched to stills with keyframe zoom/pan. The project keeps NumPy 2.x for compatibility with Kaggle's preinstalled binary packages; do not install Wan's full requirements file, which would downgrade NumPy.
 
 SVD XT animates the selected scene's keyframe and does not use its text prompt during video generation. It runs one pipeline per CUDA GPU with CPU offload; two T4s improve multi-scene throughput but their VRAM is not combined. Begin with 14 or 25 frames. The Log box reports measured generation seconds and peak allocated VRAM per GPU for each clip; these are runtime measurements, not fixed T4 guarantees.
 

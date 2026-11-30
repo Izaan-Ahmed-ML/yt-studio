@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -443,6 +444,7 @@ class Wan22VideoGenerator:
     max_frames = 121
     source_fps = 24
     minimum_model_cache_gib = 34
+    draft_max_area = 832 * 480
 
     def __init__(self, config: Any):
         self.config = config
@@ -631,38 +633,19 @@ class Wan22VideoGenerator:
             output_paths.append(output)
 
         started = time.perf_counter()
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            suffix=".json",
-            prefix="yt-studio-wan22-",
-            delete=False,
-        ) as request_file:
-            request_file.write(json.dumps({
-                "model_dir": str(self.model_path),
-                "aspect": self.config.aspect,
-                "frame_count": int(self.config.video_frames),
-                "steps": int(self.config.video_steps),
-                "scenes": job_scenes,
-            }))
-            request_path = Path(request_file.name)
-
-        command = [
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
-            "--nnodes=1",
-            "--nproc_per_node=2",
-            "-m",
-            "studio.wan22_worker",
-            "--request",
-            str(request_path),
-            "--runtime-root",
-            str(self.runtime_path),
-            "--output-fps",
-            str(self.config.fps),
-        ]
+        draft = getattr(self.config, "clip_quality", "standard") == "draft"
+        request = {
+            "model_dir": str(self.model_path),
+            "aspect": self.config.aspect,
+            "frame_count": int(self.config.video_frames),
+            "steps": (
+                max(4, min(8, int(self.config.video_steps) - 1))
+                if draft else int(self.config.video_steps)
+            ),
+            "max_area": self.draft_max_area if draft else 1280 * 704,
+            "shift": 3.0 if draft else 5.0,
+            "scenes": job_scenes,
+        }
         env = os.environ.copy()
         env.setdefault("OMP_NUM_THREADS", "1")
         project_path = str(Path(__file__).resolve().parents[1])
@@ -675,42 +658,165 @@ class Wan22VideoGenerator:
         )
 
         try:
-            result = subprocess.run(
-                command,
-                cwd=project_path,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-            worker_output = result.stdout or ""
-            for line in worker_output.splitlines():
-                self.log_callback(line)
-            if result.returncode != 0:
-                raise RuntimeError(
-                    "Wan2.2 dual-GPU generation failed "
-                    f"(exit {result.returncode}):\n{worker_output.strip()}"
+            for output in output_paths:
+                output.unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory(
+                prefix="yt-studio-wan22-"
+            ) as temp_dir:
+                temp_path = Path(temp_dir)
+                request_path = temp_path / "request.json"
+                embedding_dir = temp_path / "embeddings"
+                request["embedding_dir"] = str(embedding_dir)
+                request_path.write_text(
+                    json.dumps(request), encoding="utf-8"
                 )
-            missing = [str(path) for path in output_paths if not path.is_file()]
-            if missing:
-                raise RuntimeError(
-                    "Wan2.2 worker completed without writing clip(s): "
-                    + ", ".join(missing)
+                common_args = [
+                    "--request", str(request_path),
+                    "--runtime-root", str(self.runtime_path),
+                ]
+                encoder_command = [
+                    sys.executable,
+                    "-m",
+                    "studio.wan22_encode",
+                    *common_args,
+                    "--embedding-dir",
+                    str(embedding_dir),
+                ]
+                self.log_callback(
+                    "MODEL DEBUG: Encoding Wan2.2 prompts on cuda:0 in a "
+                    "separate process before video generation."
                 )
+                self._run_worker_command(
+                    encoder_command, env, project_path, "text encoder"
+                )
+
+                dual_env = env.copy()
+                dual_env["PYTORCH_CUDA_ALLOC_CONF"] = (
+                    "expandable_segments:True"
+                )
+                dual_command = [
+                    sys.executable,
+                    "-m",
+                    "torch.distributed.run",
+                    "--standalone",
+                    "--nnodes=1",
+                    "--nproc_per_node=2",
+                    "-m",
+                    "studio.wan22_worker",
+                    *common_args,
+                    "--output-fps",
+                    str(self.config.fps),
+                ]
+                try:
+                    self._run_worker_command(
+                        dual_command, dual_env, project_path, "Wan2.2"
+                    )
+                except RuntimeError as exc:
+                    if not self._is_cuda_oom(str(exc)):
+                        raise
+                    self.log_callback(
+                        "FALLBACK: Wan2.2 dual-GPU run hit CUDA OOM; "
+                        "retrying once on cuda:0 with the README low-VRAM "
+                        "flags (offload_model=True, "
+                        "convert_model_dtype=True, t5_cpu=True)."
+                    )
+                    for output in output_paths:
+                        output.unlink(missing_ok=True)
+                    fallback_env = env.copy()
+                    fallback_env["PYTORCH_CUDA_ALLOC_CONF"] = (
+                        "expandable_segments:True"
+                    )
+                    fallback_env["CUDA_VISIBLE_DEVICES"] = "0"
+                    for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE"):
+                        fallback_env.pop(name, None)
+                    fallback_command = [
+                        sys.executable,
+                        "-m",
+                        "studio.wan22_worker",
+                        *common_args,
+                        "--output-fps",
+                        str(self.config.fps),
+                        "--single-gpu",
+                    ]
+                    self._run_worker_command(
+                        fallback_command,
+                        fallback_env,
+                        project_path,
+                        "Wan2.2 single-GPU fallback",
+                    )
+
+                missing = [
+                    str(path) for path in output_paths if not path.is_file()
+                ]
+                if missing:
+                    raise RuntimeError(
+                        "Wan2.2 worker completed without writing clip(s): "
+                        + ", ".join(missing)
+                    )
         except OSError as exc:
+            for output in output_paths:
+                output.unlink(missing_ok=True)
             raise RuntimeError(
-                "Could not launch the Wan2.2 dual-GPU worker. Ensure the "
-                "notebook is running in Kaggle or Colab with PyTorch "
-                f"distributed support. Original error: {exc}"
+                "Could not launch the Wan2.2 prompt encoder or worker. "
+                "Ensure the notebook is running in Kaggle or Colab with "
+                f"PyTorch and CUDA support. Original error: {exc}"
             ) from exc
-        finally:
-            request_path.unlink(missing_ok=True)
+        except Exception:
+            for output in output_paths:
+                output.unlink(missing_ok=True)
+            raise
 
         self.log_callback(
             f"CLIP SUMMARY: Wan2.2 generated {len(output_paths)} "
             f"keyframe-conditioned clip(s) in {time.perf_counter() - started:.1f}s."
         )
         return output_paths
+
+    @staticmethod
+    def _is_cuda_oom(output: str) -> bool:
+        normalized = output.casefold()
+        return "cuda oom" in normalized or "outofmemoryerror" in normalized or (
+            "out of memory" in normalized and "cuda" in normalized
+        )
+
+    @staticmethod
+    def _failure_summary(output: str, phase: str) -> str:
+        if Wan22VideoGenerator._is_cuda_oom(output):
+            gpu_match = re.search(
+                r"(?:cuda:|local_rank\s*[:= ]\s*|rank\s*[:= ]?\s*)(\d+)",
+                output,
+                re.IGNORECASE,
+            )
+            gpu = gpu_match.group(1) if gpu_match else "0"
+            if phase == "text encoder" or "t5.py" in output.casefold():
+                return f"CUDA OOM on GPU{gpu} in text encoder"
+            return f"CUDA OOM on GPU{gpu} in Wan2.2 generation"
+        return f"Wan2.2 {phase} failed"
+
+    def _run_worker_command(
+        self,
+        command: list[str],
+        env: dict[str, str],
+        project_path: str,
+        phase: str,
+    ) -> None:
+        result = subprocess.run(
+            command,
+            cwd=project_path,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        output = result.stdout or ""
+        if result.returncode != 0:
+            trace = "\n".join(output.splitlines()[-30:])
+            summary = self._failure_summary(output, phase)
+            raise RuntimeError(
+                f"{summary}\n{trace}".rstrip()
+            )
+        for line in output.splitlines():
+            self.log_callback(line)
 
     def unload(self) -> None:
         gc.collect()
