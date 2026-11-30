@@ -812,6 +812,8 @@ class Wan22VideoGenerator:
         if result.returncode != 0:
             trace = "\n".join(output.splitlines()[-30:])
             summary = self._failure_summary(output, phase)
+            if not self._is_cuda_oom(output):
+                summary += f" (exit code {result.returncode})"
             raise RuntimeError(
                 f"{summary}\n{trace}".rstrip()
             )

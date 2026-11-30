@@ -1252,6 +1252,21 @@ def test_wan22_oom_fallback_and_trace_tail():
         else:
             raise AssertionError("Worker OOM should report a trace tail.")
 
+    with patch(
+        "studio.videogen.subprocess.run",
+        return_value=SimpleNamespace(returncode=-9, stdout=""),
+    ):
+        try:
+            generator._run_worker_command(
+                ["python", "-m", "encoder"], {}, ".", "text encoder"
+            )
+        except RuntimeError as exc:
+            assert str(exc) == (
+                "Wan2.2 text encoder failed (exit code -9)"
+            )
+        else:
+            raise AssertionError("Empty encoder failure should show its code.")
+
 
 def test_svd_clip_encoding():
     if shutil.which("ffmpeg") is None:
